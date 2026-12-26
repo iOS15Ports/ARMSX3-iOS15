@@ -104,15 +104,24 @@ struct VirtualControllerView: View {
         return padSize.width > padSize.height ? .landscape : .portrait
     }
 
+    // Shrink the fixed-size pad to fit narrow windows instead of clipping its sides.
+    private var scale: CGFloat {
+        guard padSize.width > 0, padSize.height > 0 else { return 1 }
+        return min(1, padSize.width / 520, padSize.height / 360)
+    }
+    private func scaled(_ size: CGSize) -> CGSize {
+        CGSize(width: size.width * scale, height: size.height * scale)
+    }
+
     private var layout: PadSlotLayout {
         (editor?.draft ?? PadLayoutStore.shared.library.layout(for: serial))[slot]
     }
 
     var body: some View {
         let layout = layout
-        VStack(spacing: 14) {
+        VStack(spacing: 14 * scale) {
             Spacer()
-            HStack(spacing: 10) {
+            HStack(spacing: 10 * scale) {
                 button(.l2, .L2, Self.shoulder)
                 button(.l1, .L1, Self.shoulder)
                 Spacer()
@@ -175,6 +184,7 @@ struct VirtualControllerView: View {
         }
         .overlay { FloatingStickZones() }
         .environment(\.padSlot, layout)
+        .environment(\.padSlotKind, slot)
         .environment(\.padArea, padSize)
         .compatOnGeometryChange(for: CGSize.self) { $0.size } action: { padSize = $0 }
         .onBookFoldChange { bookFold = $0 }
@@ -208,7 +218,7 @@ struct VirtualControllerView: View {
     }
 
     private func button(_ piece: PadPiece, _ button: Rpcs3PadButton, _ base: CGSize) -> some View {
-        PadPieceView(piece: piece, base: base) { PadButton(control: Self.control(button), size: $0) }
+        PadPieceView(piece: piece, base: scaled(base)) { PadButton(control: Self.control(button), size: $0) }
     }
 
     // Each left piece mirrors its right partner across the middle.
@@ -216,17 +226,22 @@ struct VirtualControllerView: View {
                                            .tiltLeft, .tiltForward, .tiltBack, .tiltRight]
 
     private func motion(_ piece: PadPiece) -> some View {
-        PadPieceView(piece: piece, base: Self.small) { PadMotionButton(gesture: piece.gesture!, size: $0) }
+        PadPieceView(piece: piece, base: scaled(Self.small)) { PadMotionButton(gesture: piece.gesture!, size: $0) }
     }
 
     private func stick(_ piece: PadPiece, click: Rpcs3PadButton) -> some View {
-        PadPieceView(piece: piece, base: Self.stick) { PadStick(left: piece == .lstick, click: click, size: $0.width) }
+        PadPieceView(piece: piece, base: scaled(Self.stick)) { PadStick(left: piece == .lstick, click: click, size: $0.width) }
     }
 
     // L3 and R3 are laid out from their stick's measured frame, so they follow an unmoved stick and a drag never waits on a measure.
     @ViewBuilder private func stickClick(_ piece: PadPiece, _ click: Rpcs3PadButton, beside stick: CGRect?) -> some View {
-        if let stick, let spot = piece.clickSpot(beside: stick, size: Self.home, gap: Self.clickGap) {
-            PadPieceView(piece: piece, base: Self.home, spot: spot) { PadButton(control: Self.control(click), size: $0) }
+        // Fall back to the stick's default corner until its frame is measured,
+        // so L3/R3 never vanish waiting on a preference after rotation.
+        let fallback = CGRect(x: piece == .l3 ? 16 : max(16, padSize.width - 16 - Self.stick.width * scale),
+                              y: max(0, padSize.height - 20 - Self.stick.height * scale),
+                              width: Self.stick.width * scale, height: Self.stick.height * scale)
+        if let spot = piece.clickSpot(beside: stick ?? fallback, size: scaled(Self.home), gap: Self.clickGap * scale) {
+            PadPieceView(piece: piece, base: scaled(Self.home), spot: spot) { PadButton(control: Self.control(click), size: $0) }
                 .position(spot)
         }
     }
@@ -236,7 +251,7 @@ struct VirtualControllerView: View {
         let split = layout.isSplit(cluster)
         // One cross behind four arrows reads as a d-pad and shows a diagonal works; each arrow keeps its own touch frame.
         let cross = cluster == .dpad && PadArt.image(Self.control(.up).art) == nil
-        return PadPieceView(piece: cluster, base: CGSize(width: Self.face * 3, height: Self.face * 3)) { size in
+        return PadPieceView(piece: cluster, base: CGSize(width: Self.face * 3 * scale, height: Self.face * 3 * scale)) { size in
             let face = size.width / 3
             VStack(spacing: 0) {
                 member(top, face, alone: split && cross)
@@ -311,6 +326,10 @@ private struct PadSlotEnvironmentKey: EnvironmentKey {
     static let defaultValue = PadSlotLayout()
 }
 
+private struct PadSlotKindEnvironmentKey: EnvironmentKey {
+    static let defaultValue = PadSlot.landscape
+}
+
 private struct PadAreaEnvironmentKey: EnvironmentKey {
     static let defaultValue = CGSize.zero
 }
@@ -331,6 +350,11 @@ extension EnvironmentValues {
     var padSlot: PadSlotLayout {
         get { self[PadSlotEnvironmentKey.self] }
         set { self[PadSlotEnvironmentKey.self] = newValue }
+    }
+
+    var padSlotKind: PadSlot {
+        get { self[PadSlotKindEnvironmentKey.self] }
+        set { self[PadSlotKindEnvironmentKey.self] = newValue }
     }
 
     var padArea: CGSize {
@@ -362,6 +386,7 @@ private struct PadPieceView<Content: View>: View {
     var spot: CGPoint? = nil
     @ViewBuilder let content: (CGSize) -> Content
     @Environment(\.padSlot) private var slot
+    @Environment(\.padSlotKind) private var slotKind
     @Environment(\.padArea) private var area
     @Environment(\.padEditor) private var editor
     @Environment(\.padPieceOpacity) private var inheritedOpacity
@@ -380,8 +405,6 @@ private struct PadPieceView<Content: View>: View {
         let shift = offset(placement)
         let drawn = CGSize(width: base.width * placement.size, height: base.height * placement.size)
         let editing = editor.map { !$0.trying } ?? false
-        // Hidden until the default spot is known, so a moved piece never flashes there first.
-        let waiting = spot == nil && placement.centre != nil && home == .zero
         content(drawn)
             // Faded here and not on the whole piece: a faded edit overlay takes no touch.
             .opacity(placement.hidden ? (editing ? 0.3 : 0) : 1)
@@ -401,11 +424,12 @@ private struct PadPieceView<Content: View>: View {
                 if editing { PadPieceEditOverlay(piece: piece, placement: placement) }
             }
             .frame(width: base.width, height: base.height)
-            .opacity(waiting ? 0 : 1)
             .transformPreference(PadArtFrames.self) { if placement.hidden { $0 = [:] } }
             .transformPreference(PadStickFrames.self) { if placement.hidden { $0 = [:] } }
             .transformPreference(PadMotionFrames.self) { if placement.hidden { $0 = [:] } }
             .offset(shift)
+            // Rotation switches slot; the old direction's home would fling the piece off-screen.
+            .compatOnChange(of: slotKind) { _, _ in home = .zero }
             .compatOnGeometryChange(for: CGRect.self) { $0.frame(in: .named(VirtualControllerView.space)) } action: { measured in
                 // `home` is the un-shifted layout spot the offset is computed
                 // from. Storing the shifted frame fed the offset back into
@@ -424,7 +448,12 @@ private struct PadPieceView<Content: View>: View {
         guard let centre = placement.centre else { return .zero }
         let from = spot ?? (home == .zero ? nil : CGPoint(x: home.midX, y: home.midY))
         guard let from else { return .zero }
-        return CGSize(width: centre.x * area.width - from.x, height: centre.y * area.height - from.y)
+        // Clamp the placed centre inside the pad so a piece can never land off-screen.
+        let halfW = base.width * placement.size / 2
+        let halfH = base.height * placement.size / 2
+        let targetX = area.width > halfW * 2 ? min(max(centre.x * area.width, halfW), area.width - halfW) : area.width / 2
+        let targetY = area.height > halfH * 2 ? min(max(centre.y * area.height, halfH), area.height - halfH) : area.height / 2
+        return CGSize(width: targetX - from.x, height: targetY - from.y)
     }
 }
 
