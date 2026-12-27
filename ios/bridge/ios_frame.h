@@ -111,6 +111,13 @@ namespace armsx3::ios_frame
 	// Null when no view is attached.
 	void* current_view();
 
+#ifdef HAVE_METAL
+	bool prepare_metal_layer(bool (*prepare)(void*));
+	void* native_metal_layer() noexcept;
+	bool metal_view_visible();
+	void release_metal_layer();
+#endif
+
 	// Atomic loads of values published on the main thread, so the RSX thread can read them every frame.
 
 	// Pixels, not points, or the swapchain would be built at a fraction of the presented resolution; 0 while the gate is closed.

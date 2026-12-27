@@ -134,10 +134,33 @@ struct cfg_root : cfg::node
 	{
 		node_video(cfg::node* _this) : cfg::node(_this, "Video") {}
 
-#if defined(HAVE_VULKAN)
-		cfg::_enum<video_renderer> renderer{ this, "Renderer", video_renderer::vulkan, true };
+		struct renderer_setting : cfg::_enum<video_renderer>
+		{
+			using _enum = cfg::_enum<video_renderer>;
+			using _enum::_enum;
+
+#if defined(HAVE_METAL) && TARGET_OS_IPHONE
+			static constexpr bool has_metal_view = true;
 #else
-		cfg::_enum<video_renderer> renderer{ this, "Renderer", video_renderer::opengl, true };
+			static constexpr bool has_metal_view = false;
+#endif
+
+			std::vector<std::string> to_list() const override
+			{
+				auto names = _enum::to_list();
+				if constexpr (has_metal_view)
+				{
+					return {names[static_cast<usz>(video_renderer::vulkan)], names[static_cast<usz>(video_renderer::metal)]};
+				}
+				names.erase(names.begin() + static_cast<usz>(video_renderer::metal));
+				return names;
+			}
+		};
+
+#if defined(HAVE_VULKAN)
+		renderer_setting renderer{ this, "Renderer", video_renderer::vulkan, !renderer_setting::has_metal_view };
+#else
+		renderer_setting renderer{ this, "Renderer", video_renderer::opengl, !renderer_setting::has_metal_view };
 #endif
 
 		cfg::_enum<video_resolution> resolution{ this, "Resolution", video_resolution::_720p };

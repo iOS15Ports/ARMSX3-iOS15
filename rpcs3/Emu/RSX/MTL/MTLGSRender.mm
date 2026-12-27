@@ -1,26 +1,17 @@
 #include "stdafx.h"
 #include "MTLGSRender.h"
-#include "Emu/RSX/Core/RSXContext.h"
-#include "Emu/RSX/Core/RSXDisplayOutput.h"
 #include "Emu/RSX/Core/RSXRendererFactory.h"
 #include "Emu/RSX/GSFrameBase.h"
+#include "Emu/RSX/RSXThread.h"
 #include "Emu/system_config.h"
 
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <dispatch/dispatch.h>
 
-#include <cstdio>
-
 namespace
 {
 	constexpr long frames_in_flight = 3;
-
-	// TODO: Route these printf-style diagnostics through rsx_log.
-	void metal_log(const char* message)
-	{
-		std::fprintf(stderr, "[RSX Metal] %s\n", message);
-	}
 }
 
 struct MTLGSRender::metal_state
@@ -34,23 +25,6 @@ struct MTLGSRender::metal_state
 MTLGSRender::MTLGSRender(rsx::context* ctx, rsx::display_output* output) noexcept
 	: render_backend(ctx, output)
 {
-	m_config = {};
-	m_config.supports_multidraw = false;
-	m_config.supports_hw_instanced_rendering = false;
-	m_config.supports_programmable_blending = false;
-	m_config.supports_extended_depth_range = false;
-	m_config.supports_last_provoking_vertex = false;
-	m_config.supports_normalized_barycentrics = false;
-	m_config.supports_hw_msaa = false;
-	m_config.supports_hw_a2c = false;
-	m_config.supports_hw_a2c_1spp = false;
-	m_config.supports_hw_a2one = false;
-	m_config.supports_framebufferless_rendering = false;
-	m_config.supports_hw_renormalization = false;
-	m_config.supports_hw_conditional_render = false;
-	m_config.supports_passthrough_dma = false;
-	m_config.supports_host_gpu_labels = false;
-	m_config.supports_asynchronous_compute = false;
 }
 
 MTLGSRender::~MTLGSRender()
@@ -63,14 +37,14 @@ bool MTLGSRender::prepare_layer(void* native_layer)
 	CAMetalLayer* layer = (__bridge CAMetalLayer*)native_layer;
 	if (![layer isKindOfClass:[CAMetalLayer class]])
 	{
-		metal_log("Expected a CAMetalLayer");
+		rsx_log.error("Metal: expected a CAMetalLayer");
 		return false;
 	}
 
 	id<MTLDevice> device = MTLCreateSystemDefaultDevice();
 	if (!device)
 	{
-		metal_log("No Metal device available");
+		rsx_log.error("Metal: no device available");
 		return false;
 	}
 
@@ -96,19 +70,19 @@ void MTLGSRender::on_init()
 		state->device = state->layer.device;
 		if (!state->device)
 		{
-			metal_log("No prepared Metal layer on the display output");
+			rsx::request_device_lost_shutdown("Metal: no prepared layer on the display output");
 			return;
 		}
 
 		state->queue = [state->device newCommandQueue];
 		if (!state->queue || !state->slots)
 		{
-			metal_log("Failed to initialize the Metal presentation queue");
+			rsx::request_device_lost_shutdown("Metal: failed to initialize the presentation queue");
 			return;
 		}
 
 		m_metal = std::move(state);
-		metal_log("Clear-only presenter ready");
+		rsx_log.notice("Metal: Clear-only presenter ready");
 	}
 }
 
@@ -130,11 +104,6 @@ rsx::device_status MTLGSRender::check_device_status() const
 	return m_metal ? rsx::device_status::ok : rsx::device_status::lost;
 }
 
-std::unique_ptr<rsx::context_resources> MTLGSRender::create_context_resources(rsx::context*)
-{
-	return std::make_unique<rsx::context_resources>();
-}
-
 void MTLGSRender::emit_geometry(u32)
 {
 	// TODO: Upload RSX textures and track aliased color/depth surfaces per context.
@@ -142,21 +111,31 @@ void MTLGSRender::emit_geometry(u32)
 	// TODO: Build a pipeline cache keyed by shaders, layout, formats and blend state before encoding draws.
 }
 
-bool MTLGSRender::present_frame(const rsx::display_flip_info_t&)
+bool MTLGSRender::present_frame(const rsx::display_flip_info_t& info)
 {
-	if (!m_metal)
+	if (!m_frame)
+	{
 		return false;
+	}
 
+	const bool presented = m_metal && !info.skip_frame && m_frame->shown() && present_clear();
+	m_frame->flip(m_context, !presented);
+	return presented;
+}
+
+bool MTLGSRender::present_clear()
+{
 	@autoreleasepool
 	{
-		const CGSize size = m_metal->layer.drawableSize;
-		if (size.width < 1 || size.height < 1)
+		if (m_frame->client_width() < 1 || m_frame->client_height() < 1)
+		{
 			return false;
+		}
 
 		dispatch_semaphore_t slots = m_metal->slots;
 		dispatch_semaphore_wait(slots, DISPATCH_TIME_FOREVER);
 		id<CAMetalDrawable> drawable = [m_metal->layer nextDrawable];
-		if (!drawable)
+		if (!drawable || !m_frame->shown())
 		{
 			dispatch_semaphore_signal(slots);
 			return false;
@@ -174,14 +153,14 @@ bool MTLGSRender::present_frame(const rsx::display_flip_info_t&)
 		if (!encoder)
 		{
 			dispatch_semaphore_signal(slots);
-			metal_log("Could not encode the clear pass");
+			rsx_log.error("Metal: could not encode the clear pass");
 			return false;
 		}
 		[encoder endEncoding];
 
 		[commands addCompletedHandler:^(id<MTLCommandBuffer> completed) {
 			if (completed.status == MTLCommandBufferStatusError)
-				metal_log("Metal command buffer failed");
+				rsx_log.error("Metal: command buffer failed");
 			dispatch_semaphore_signal(slots);
 		}];
 		[commands presentDrawable:drawable];

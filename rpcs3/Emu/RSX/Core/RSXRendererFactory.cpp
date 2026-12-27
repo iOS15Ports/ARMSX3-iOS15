@@ -13,6 +13,10 @@
 #include "Emu/RSX/VK/VKGSRender.h"
 #endif
 
+#if defined(HAVE_METAL)
+#include "Emu/RSX/MTL/MTLGSRender.h"
+#endif
+
 namespace rsx
 {
 	void create_render_thread(utils::serial* ar)
@@ -24,6 +28,10 @@ namespace rsx
 	{
 		switch (renderer)
 		{
+#if defined(HAVE_METAL)
+		case video_renderer::metal:
+			return video_renderer::metal;
+#endif
 		case video_renderer::opengl:
 #if !defined(__APPLE__)
 			return video_renderer::opengl;
@@ -46,6 +54,10 @@ namespace rsx
 	{
 		switch (resolve_render_backend_type(renderer))
 		{
+#if defined(HAVE_METAL)
+		case video_renderer::metal:
+			return std::make_unique<MTLGSRender>(ctx, display);
+#endif
 #if !defined(__APPLE__)
 		case video_renderer::opengl:
 			return std::make_unique<GLGSRender>(ctx, display);

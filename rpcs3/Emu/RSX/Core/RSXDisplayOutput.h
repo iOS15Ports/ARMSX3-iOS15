@@ -23,6 +23,7 @@ namespace rsx
 		display_output& operator=(const display_output&) = delete;
 
 		GSFrameBase* frame() const { return m_frame; }
+		void* native_metal_layer() const noexcept;
 
 		// In continuous mode the window stays open when emulation stops.
 		void set_continuous_mode(bool continuous_mode) { m_continuous_mode = continuous_mode; }

@@ -265,7 +265,6 @@ namespace armsx3::bridge
 			.save_emu_settings = ARMSX3_REAL(save_emu_settings, [] { ::armsx3::bridge::settings::on_save_emu_settings(); }),
 			.close_gs_frame = ARMSX3_OWNED(4, close_gs_frame, [] {}),
 			.get_gs_frame = ARMSX3_REAL(get_gs_frame, services.get_gs_frame),
-			// iOS forces Vulkan, so the frame is reused.
 			.replace_gs_frame = ARMSX3_REAL(replace_gs_frame, services.get_gs_frame),
 			// `Qt` is the core's real-camera value; every other value gets the null handler.
 			.get_camera_handler = ARMSX3_REAL(get_camera_handler, [camera = services.get_camera_handler]() -> std::shared_ptr<camera_handler_base>

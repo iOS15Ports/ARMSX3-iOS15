@@ -34252,6 +34252,22 @@
         }
       }
     },
+    "Metal" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Metal (experimental, clear only)"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Metal（实验性，仅清屏）"
+          }
+        }
+      }
+    },
     "Method" : {
       "localizations" : {
         "en" : {

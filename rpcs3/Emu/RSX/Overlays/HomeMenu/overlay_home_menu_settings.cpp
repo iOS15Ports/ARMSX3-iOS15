@@ -155,7 +155,10 @@ namespace rsx
 #ifndef __ANDROID__
 			// ARMSX3: the app's own menus switch the renderer, and save it with the game's settings.
 			// Written here it would change g_cfg behind them, and the next boot would undo it.
-			add_dropdown(&g_cfg.video.renderer, localized_string_id::HOME_MENU_SETTINGS_VIDEO_RENDERER);
+			if (g_cfg.video.renderer.get_is_dynamic())
+			{
+				add_dropdown(&g_cfg.video.renderer, localized_string_id::HOME_MENU_SETTINGS_VIDEO_RENDERER);
+			}
 #endif
 
 			add_unsigned_slider(&g_cfg.video.resolution_scale_percent, localized_string_id::HOME_MENU_SETTINGS_VIDEO_RESOLUTION_SCALE_PERCENT, "%", 25);

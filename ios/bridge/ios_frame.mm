@@ -59,6 +59,11 @@ namespace armsx3::ios_frame
 		// Two pointers, so reattaching the same view does not bump the epoch while attaching a different one does.
 		UIView* s_view = nil;
 		const void* s_last_view = nullptr;
+#ifdef HAVE_METAL
+		CAMetalLayer* s_metal_layer = nil;
+		u64 s_metal_epoch = 0;
+		atomic_t<u64> s_visible_epoch{0};
+#endif
 
 		bool on_main_thread()
 		{
@@ -252,6 +257,12 @@ namespace armsx3::ios_frame
 
 		void publish_metrics(UIView* view)
 		{
+#ifdef HAVE_METAL
+			if (view == s_view)
+			{
+				s_visible_epoch = [view window] ? display_epoch() : 0;
+			}
+#endif
 			if (view == nil)
 			{
 				s_pixel_width  = k_metric_declined;
@@ -383,7 +394,6 @@ namespace armsx3::ios_frame
 		// CGRectZero: the caller's layout pass sizes it and -layoutSubviews republishes the metrics.
 		ArmsX3MetalView* view = [[ArmsX3MetalView alloc] initWithFrame:CGRectZero];
 
-		// CMake passes no -fobjc-arc, so this is manual retain/release; under ARC the view would dangle without this branch.
 #if __has_feature(objc_arc)
 		return (__bridge_retained void*)view;
 #else
@@ -444,6 +454,43 @@ namespace armsx3::ios_frame
 	{
 		return (__bridge void*)s_view;
 	}
+
+#ifdef HAVE_METAL
+	bool prepare_metal_layer(bool (*prepare)(void*))
+	{
+		dispatch_block_t setup = ^{
+			[s_view layoutIfNeeded];
+			CALayer* layer = [s_view layer];
+			s_metal_layer = prepare((__bridge void*)layer) ? (CAMetalLayer*)layer : nil;
+			s_metal_epoch = display_epoch();
+		};
+
+		if (on_main_thread())
+		{
+			setup();
+		}
+		else
+		{
+			dispatch_sync(dispatch_get_main_queue(), setup);
+		}
+		return s_metal_layer != nil;
+	}
+
+	void* native_metal_layer() noexcept
+	{
+		return (__bridge void*)s_metal_layer;
+	}
+
+	bool metal_view_visible()
+	{
+		return s_scene_active.load() && s_visible_epoch.load() == s_metal_epoch;
+	}
+
+	void release_metal_layer()
+	{
+		s_metal_layer = nil;
+	}
+#endif
 
 	// 0 while the scene is inactive once the renderer has flipped since attach; -1 is passed through.
 	int client_pixel_width()

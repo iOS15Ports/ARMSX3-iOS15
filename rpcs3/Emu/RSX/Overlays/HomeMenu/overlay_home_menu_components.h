@@ -125,7 +125,7 @@ namespace rsx
 			home_menu_dropdown(cfg::_enum<T>* setting, const std::string& text)
 				: home_menu_setting<T, cfg::_enum<T>>(setting, text)
 			{
-				for (size_t index = 0; index < setting->size(); index++)
+				for (size_t index = 0, count = setting->to_list().size(); index < count; index++)
 				{
 					auto translated = g_emu_callbacks.get_localized_setting(home_menu_setting<T, cfg::_enum<T>>::m_setting, static_cast<u32>(index));
 					m_options.emplace_back(std::move(translated));

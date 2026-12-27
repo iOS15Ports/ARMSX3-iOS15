@@ -9,6 +9,10 @@ endif()
 
 project(rpcs3 LANGUAGES C CXX)
 
+if(APPLE)
+    enable_language(OBJCXX)
+endif()
+
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
@@ -31,7 +35,7 @@ if(NOT MSVC)
     check_cxx_compiler_flag("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=." COMPILER_HAS_FILE_PREFIX_MAP)
 
     if(COMPILER_HAS_FILE_PREFIX_MAP)
-        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.>")
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX,OBJCXX>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.>")
     endif()
 endif()
 

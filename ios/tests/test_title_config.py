@@ -259,7 +259,7 @@ def read(path):
     return text
 
 
-def product_text(render_source):
+def product_text(render_source, metal=False):
     """The LLVM arm of write_product_config()'s literal, as the device build writes it."""
     body = re.search(r"std::fputs\(\s*\n(.*?)\n\s*f\);", render_source, re.S)
     if body is None:
@@ -267,7 +267,9 @@ def product_text(render_source):
     out, skipping = [], False
     for line in body.group(1).split("\n"):
         s = line.strip().rstrip(",")
-        if s.startswith("#else"):
+        if s == "#ifndef HAVE_METAL":
+            skipping = metal
+        elif s.startswith("#else"):
             skipping = True
         elif s.startswith("#endif"):
             skipping = False
@@ -442,6 +444,13 @@ class RealFiles(unittest.TestCase):
 
     def test_product_pins_the_os_scheduler(self):
         self.assertIn('  Thread Scheduler Mode: "Operating System"\n', section(product_text(read(RENDER)), "Core") or "")
+
+    def test_only_metal_builds_unlock_the_video_renderer(self):
+        render = read(RENDER)
+        self.assertIn('  Renderer: "Vulkan"\n', section(product_text(render), "Video") or "")
+        product = product_text(render, metal=True)
+        self.assertNotIn("Renderer:", section(product, "Video") or "")
+        self.assertIn('  Renderer: "Cubeb"\n', section(product, "Audio") or "")
 
 
 class Mutations(unittest.TestCase):

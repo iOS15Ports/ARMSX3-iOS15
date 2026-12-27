@@ -180,7 +180,10 @@ extension XmbHost {
             kind = .setting(choices: [on, off], selected: value == "true" ? 0 : 1)
         } else if !leaf.variants.isEmpty {
             values = leaf.variants
-            kind = .setting(choices: leaf.variants, selected: leaf.variants.firstIndex(of: value))
+            let labels = values.map { $0 == "Metal" ? SettingsModel.localizedCore($0) : $0 }
+            let selected = values.firstIndex(of: value)
+            if let selected { shown = labels[selected] }
+            kind = .setting(choices: labels, selected: selected)
         } else if leaf.type == "int" || leaf.type == "uint", let lo = Int(leaf.min), let hi = Int(leaf.max), hi > lo,
                   !hi.subtractingReportingOverflow(lo).overflow {
             let step = coreSteps ? XmbRangeSteps.coreStep(min: lo, max: hi) : XmbRangeSteps.listStep(min: lo, max: hi)

@@ -655,6 +655,26 @@ target_sources(rpcs3_emu PRIVATE
     RSX/Utils/rsx_utils.cpp
 )
 
+if(APPLE)
+    target_sources(rpcs3_emu PRIVATE
+        RSX/MTL/MTLGSRender.h
+        RSX/MTL/MTLGSRender.mm
+    )
+    target_compile_definitions(rpcs3_emu PUBLIC HAVE_METAL=1)
+    set_target_properties(rpcs3_emu PROPERTIES
+        OBJCXX_STANDARD ${CMAKE_CXX_STANDARD}
+        OBJCXX_STANDARD_REQUIRED ON
+    )
+    set_source_files_properties(RSX/MTL/MTLGSRender.mm PROPERTIES
+        COMPILE_OPTIONS "-fobjc-arc;-fblocks;-Werror=unguarded-availability-new"
+        SKIP_PRECOMPILE_HEADERS ON
+    )
+    find_library(METAL_FRAMEWORK Metal REQUIRED)
+    find_library(QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
+    find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
+    target_link_libraries(rpcs3_emu PRIVATE ${METAL_FRAMEWORK} ${QUARTZCORE_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
+endif()
+
 if(NOT APPLE)
     target_sources(rpcs3_emu PRIVATE
         RSX/GL/GLCommonDecompiler.cpp

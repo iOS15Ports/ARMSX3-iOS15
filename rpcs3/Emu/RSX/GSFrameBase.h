@@ -34,6 +34,7 @@ public:
 	virtual bool has_alpha() = 0;
 
 	virtual display_handle_t handle() const = 0;
+	virtual void* native_metal_layer() const noexcept { return nullptr; }
 
 	// Bumped whenever handle() starts referring to a DIFFERENT native window.
 	//

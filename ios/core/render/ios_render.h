@@ -20,7 +20,7 @@ class AudioBackend;
 
 namespace armsx3::ios_render
 {
-	// The init_gs_render body: the setting picks the backend, OpenGL resolves to Vulkan, and anything else is Null.
+	// The init_gs_render body: the setting picks the backend and OpenGL resolves to Vulkan.
 	void init_gs_render(utils::serial* ar);
 
 	// Fills get_gs_frame, init_gs_render and get_audio here, where GSFrameBase is a complete type the Objective-C++ side cannot see.
@@ -77,6 +77,6 @@ namespace armsx3::ios_render
 	// Log listeners, raised channels, host services and working directory, once per process; 0 or the chdir errno. Run before Rpcs3IOS_Initialize.
 	int prepare_host();
 
-	// Writes armsx3-product.yml, the boot override, on every call: Vulkan, Cubeb with a Stereo layout, LLVM when the core has it.
+	// Writes armsx3-product.yml, the boot override, on every call: Cubeb with a Stereo layout, LLVM when the core has it.
 	std::string write_product_config();
 }

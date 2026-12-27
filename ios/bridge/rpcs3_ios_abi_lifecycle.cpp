@@ -50,6 +50,11 @@ namespace armsx3::bridge::abi_internal
 			node = *it;
 		}
 
+		if (probe.video.renderer.has_metal_view && node == &probe.video.renderer)
+		{
+			return false;
+		}
+
 		if (leaf.k == armsx3::bridge::title_config::item::kind::list)
 		{
 			return node->get_type() == cfg::type::set && node->from_list(std::vector<std::string>(leaf.entries));
@@ -357,7 +362,11 @@ Rpcs3IOS_Status Rpcs3IOS_Initialize(void)
 	Emu.SetHasGui(false);
 
 	// Without these, Emu.Init() asserts a graphics adapter and ApplySettings forces the Null renderer.
+#if defined(HAVE_METAL) && TARGET_OS_IPHONE
+	Emu.SetSupportedRenderers({video_renderer::vulkan, video_renderer::metal});
+#else
 	Emu.SetSupportedRenderers({video_renderer::null, video_renderer::vulkan});
+#endif
 	Emu.SetDefaultRenderer(video_renderer::vulkan);
 	Emu.SetDefaultGraphicsAdapter("Default");
 

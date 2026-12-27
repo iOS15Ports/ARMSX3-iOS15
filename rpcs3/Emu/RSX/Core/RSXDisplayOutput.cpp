@@ -23,6 +23,11 @@ namespace rsx
 		}
 	}
 
+	void* display_output::native_metal_layer() const noexcept
+	{
+		return m_frame ? m_frame->native_metal_layer() : nullptr;
+	}
+
 	void display_output::on_exit()
 	{
 		if (m_frame && !m_continuous_mode)

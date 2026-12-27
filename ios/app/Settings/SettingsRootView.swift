@@ -63,8 +63,16 @@ extension SettingsPaneKind {
         loading = false
     }
 
+    private var visibleDump: SettingsDump? {
+        guard var dump else { return nil }
+        if dump.leaves.contains(where: { $0.variants.contains("Metal") && value($0) == "Metal" }) {
+            dump.leaves.removeAll { $0.path.starts(with: ["Video", "Vulkan"]) }
+        }
+        return dump
+    }
+
     func leaves(_ pane: SettingsPane) -> [SettingLeaf] {
-        guard let dump else { return [] }
+        guard let dump = visibleDump else { return [] }
         return SettingsModel.leaves(pane, in: dump, showAdvanced: showAdvanced)
     }
 
@@ -158,7 +166,7 @@ extension SettingsPaneKind {
 
     // Nil while there is no tree.
     func search(_ query: String) -> (results: [SettingLeaf], hiddenAdvanced: Int)? {
-        guard let dump else { return nil }
+        guard let dump = visibleDump else { return nil }
         return SettingsModel.search(dump, query: query, help: help, showAdvanced: showAdvanced)
     }
 

@@ -18,6 +18,9 @@
 #include "Emu/Audio/Null/NullAudioBackend.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/RSX/Core/RSXRendererFactory.h"
+#ifdef HAVE_METAL
+#include "Emu/RSX/MTL/MTLGSRender.h"
+#endif
 #include "Emu/RSX/GSFrameBase.h"
 #include "Emu/RSX/VK/VKHelpers.h"
 
@@ -50,6 +53,19 @@ namespace armsx3::ios_render
 		// The core picks the backend from the setting, as on Android; OpenGL resolves to Vulkan, since Apple builds have no GL backend.
 		switch (rsx::resolve_render_backend_type(g_cfg.video.renderer.get()))
 		{
+#ifdef HAVE_METAL
+		case video_renderer::metal:
+			if (!armsx3::ios_frame::prepare_metal_layer(MTLGSRender::prepare_layer))
+			{
+				ios_render_log.error("renderer: Metal layer preparation failed; using Null for this boot");
+				g_cfg.video.renderer.set(video_renderer::null);
+			}
+			else
+			{
+				ios_render_log.notice("renderer: native Metal selected (clear only)");
+			}
+			break;
+#endif
 		case video_renderer::vulkan:
 			ios_render_log.notice("renderer: Vulkan selected -- MoltenVK over the view's "
 			                      "CAMetalLayer");
@@ -463,8 +479,10 @@ namespace armsx3::ios_render
 			"  SPU Decoder: \"Interpreter (static)\"\n"
 #endif
 			"  Thread Scheduler Mode: \"Operating System\"\n"
+#ifndef HAVE_METAL
 			"Video:\n"
 			"  Renderer: \"Vulkan\"\n"
+#endif
 			"Audio:\n"
 			"  Renderer: \"Cubeb\"\n"
 			"  Audio Channel Layout: \"Stereo\"\n",

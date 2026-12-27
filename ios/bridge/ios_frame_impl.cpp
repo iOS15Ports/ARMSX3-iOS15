@@ -8,6 +8,8 @@
 #include <TargetConditionals.h>
 
 #include "Emu/RSX/GSFrameBase.h"
+#include "Emu/RSX/Core/RSXRendererFactory.h"
+#include "Emu/system_config.h"
 // The arming evaluators hold while paused.
 #include "Emu/System.h"
 // ios_frame.mm may not include a core header, so the store lives here.
@@ -385,14 +387,28 @@ namespace armsx3::ios_frame
 
 	struct IosGraphicsFrame final : GSFrameBase
 	{
-		IosGraphicsFrame() = default;
+		const video_renderer m_renderer = rsx::resolve_render_backend_type(g_cfg.video.renderer);
 
-		// close() and hide() are reached from the RSX thread, so a body here would need a hop to the main thread.
+		video_renderer renderer() const override { return m_renderer; }
+#ifdef HAVE_METAL
+		void* native_metal_layer() const noexcept override
+		{
+			return m_renderer == video_renderer::metal ? armsx3::ios_frame::native_metal_layer() : nullptr;
+		}
+
+		void close() override
+		{
+			if (m_renderer == video_renderer::metal)
+			{
+				release_metal_layer();
+			}
+		}
+		bool shown() override { return m_renderer != video_renderer::metal || metal_view_visible(); }
+#else
 		void close() override {}
-		// Apple builds have Vulkan alone.
-		video_renderer renderer() const override { return video_renderer::vulkan; }
-		void reset() override {}
 		bool shown() override { return true; }
+#endif
+		void reset() override {}
 		void hide() override {}
 		void show() override {}
 		void toggle_fullscreen() override {}
