@@ -24,7 +24,7 @@ public:
 	std::string configured_logical_id() const override;
 
 private:
-	bool present_clear();
+	bool present_buffer(u32 index);
 
 	struct metal_state;
 	std::unique_ptr<metal_state> m_metal;

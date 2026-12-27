@@ -659,6 +659,7 @@ if(APPLE)
     target_sources(rpcs3_emu PRIVATE
         RSX/MTL/MTLGSRender.h
         RSX/MTL/MTLGSRender.mm
+        RSX/MTL/MTLScanout.h
     )
     target_compile_definitions(rpcs3_emu PUBLIC HAVE_METAL=1)
     set_target_properties(rpcs3_emu PROPERTIES

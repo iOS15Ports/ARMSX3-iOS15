@@ -62,7 +62,7 @@ namespace armsx3::ios_render
 			}
 			else
 			{
-				ios_render_log.notice("renderer: native Metal selected (clear only)");
+				ios_render_log.notice("renderer: native Metal selected (scanout only)");
 			}
 			break;
 #endif
