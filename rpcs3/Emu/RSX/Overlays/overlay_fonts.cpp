@@ -14,12 +14,38 @@
 #endif
 #ifdef __APPLE__
 #include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <CoreFoundation/CoreFoundation.h>
+#endif
 #endif
 
 namespace rsx
 {
 	namespace overlays
 	{
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+		// The overlay text follows the app's preferred language (Simplified
+		// Chinese or English), so the CJK font order follows it too.
+		static std::string preferred_language()
+		{
+			static const std::string language = []() -> std::string
+			{
+				const CFArrayRef languages = CFLocaleCopyPreferredLanguages();
+				if (languages == nullptr || CFArrayGetCount(languages) == 0)
+				{
+					if (languages != nullptr) CFRelease(languages);
+					return {};
+				}
+				const auto first = static_cast<CFStringRef>(CFArrayGetValueAtIndex(languages, 0));
+				char buffer[32] = {};
+				const bool ok = first != nullptr && CFStringGetCString(first, buffer, sizeof(buffer), kCFStringEncodingUTF8);
+				CFRelease(languages);
+				return ok ? std::string(buffer) : std::string{};
+			}();
+			return language;
+		}
+#endif
+
 		void codepage::initialize_glyphs(char32_t codepage_id, f32 font_size, const std::vector<u8>& ttf_data)
 		{
 			glyph_base = (codepage_id * 256);
@@ -154,13 +180,29 @@ namespace rsx
 				result.font_names.clear();
 
 				// Attempt to load a font from dev_flash before any other source.
-				// Original PS3 Chinese font first: a whole codepage is packed from
-				// the first font containing its trigger glyph, so putting the
+				// A whole codepage is packed from the first font containing its
+				// trigger glyph, so the order follows the interface language:
+				// Chinese UI gets the original PS3 Chinese font first (the
 				// Japanese font first left Simplified-only glyphs blank in the
-				// localised overlays. Japanese original second, for kana and
-				// glyphs the Chinese font does not carry.
-				result.font_names.emplace_back("SCE-PS3-DH-R-CGB.TTF");
-				result.font_names.emplace_back("SCE-PS3-SR-R-JPN.TTF");
+				// localised overlays), Japanese UI gets the Japanese original
+				// first. English UI text is default_ above (Helvetica on iOS);
+				// CJK here is only dynamic text such as trophy/game names, and
+				// keeps the upstream Japanese-first order. The other original
+				// font stays second either way, for glyphs the first lacks.
+				bool chinese_first = true;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+				chinese_first = preferred_language().rfind("zh", 0) == 0;
+#endif
+				if (chinese_first)
+				{
+					result.font_names.emplace_back("SCE-PS3-DH-R-CGB.TTF");
+					result.font_names.emplace_back("SCE-PS3-SR-R-JPN.TTF");
+				}
+				else
+				{
+					result.font_names.emplace_back("SCE-PS3-SR-R-JPN.TTF");
+					result.font_names.emplace_back("SCE-PS3-DH-R-CGB.TTF");
+				}
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 				// iOS fallback only, when neither firmware font has the glyph
 				// (or no firmware fonts are installed at all).
