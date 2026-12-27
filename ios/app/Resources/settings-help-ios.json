@@ -136,7 +136,7 @@
   "Video@@Shader Loading Dialog@@Allow custom background": "Shows a background image on the shader loading screen. By default it is the game's own PIC1.PNG artwork.",
   "Video@@Shader Loading Dialog@@Blur effect strength": "Sets how strongly the shader loading screen's background image is blurred, for readability or looks.",
   "Video@@Shader Loading Dialog@@Darkening effect strength": "Sets how much the shader loading screen's background image is darkened, for readability or looks.",
-  "Video@@Shader Precision": "Sets how precise generated shaders are. Low precision can run much faster on some hardware, but may cause minor visual glitches or flicker.",
+  "Video@@Shader Precision": "Shader precision. Defaults to High, which keeps full picture quality. Only if you manually choose Low does it trade precision for speed: much faster on some hardware, but may cause minor visual glitches or flicker. Changing it recompiles shaders.",
   "Video@@Stretch To Display Area": "Ignores the aspect ratio and stretches the picture to fill the screen.",
   "Video@@Strict Rendering Mode": "Follows the graphics API specification strictly. It can fix rare missing graphics and flicker but may slow some games; if unsure, leave it off.",
   "Video@@Strict Texture Flushing": "Flushes textures even when it is not needed. It is known to cause visual artifacts, but helps debug certain texture cache problems.",

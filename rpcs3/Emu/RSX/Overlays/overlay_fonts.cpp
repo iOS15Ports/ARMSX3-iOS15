@@ -3,6 +3,9 @@
 #include "Emu/emu_callbacks.h"
 #include "Emu/vfs_config.h"
 
+#include <mutex>
+#include <unordered_map>
+
 #ifndef _WIN32
 #include <unistd.h>
 #include <sys/types.h>
@@ -45,6 +48,40 @@ namespace rsx
 			return language;
 		}
 #endif
+
+		// Font file bytes, cached by path for the life of the process.
+		// initialize_codepage runs once per new 256-codepoint page and used to
+		// re-read the whole font file every time: a Chinese overlay menu
+		// touches dozens of pages, so the firmware fonts (and the ~74MB
+		// PingFang fallback, when it is reached) were read from disk again
+		// and again. The bytes are immutable once read, so share them.
+		// Only successful non-empty reads are cached; a font installed later
+		// (firmware install) is still picked up on the next lookup.
+		static std::shared_ptr<const std::vector<u8>> load_font_bytes(const std::string& file_path)
+		{
+			static std::mutex cache_mutex;
+			static std::unordered_map<std::string, std::shared_ptr<const std::vector<u8>>> cache;
+
+			{
+				const std::lock_guard lock(cache_mutex);
+				if (const auto it = cache.find(file_path); it != cache.end())
+				{
+					return it->second;
+				}
+			}
+
+			std::vector<u8> bytes;
+			fs::file f(file_path);
+			f.read(bytes, f.size());
+			if (bytes.empty())
+			{
+				return nullptr;
+			}
+
+			auto shared = std::make_shared<const std::vector<u8>>(std::move(bytes));
+			const std::lock_guard lock(cache_mutex);
+			return cache.emplace(file_path, std::move(shared)).first->second;
+		}
 
 		void codepage::initialize_glyphs(char32_t codepage_id, f32 font_size, const std::vector<u8>& ttf_data)
 		{
@@ -246,34 +283,37 @@ namespace rsx
 			const auto fs_settings = get_glyph_files(class_);
 
 			// Attemt to load requested font
-			std::vector<u8> bytes;
-			std::vector<u8> fallback_bytes;
+			std::shared_ptr<const std::vector<u8>> bytes;
+			std::shared_ptr<const std::vector<u8>> fallback_bytes;
 			std::string fallback_file;
 			bool font_found = false;
 
 			const auto get_font = [&](const std::string& file_path) -> bool
 			{
-				// Read font
-				fs::file f(file_path);
-				f.read(bytes, f.size());
+				// Read font (cached by path: see load_font_bytes)
+				bytes = load_font_bytes(file_path);
+				if (!bytes)
+				{
+					return false;
+				}
 
 				// Check if the character exists in the font
 				stbtt_fontinfo info;
-				if (stbtt_InitFont(&info, bytes.data(), stbtt_GetFontOffsetForIndex(bytes.data(), 0)) != 0)
+				if (stbtt_InitFont(&info, bytes->data(), stbtt_GetFontOffsetForIndex(bytes->data(), 0)) != 0)
 				{
 					font_found = stbtt_FindGlyphIndex(&info, c) != 0;
 				}
 
 				if (!font_found)
 				{
-					if (fallback_bytes.empty())
+					if (!fallback_bytes)
 					{
 						// Save this font as a fallback so we don't get a segfault or exception
-						fallback_bytes = std::move(bytes);
+						fallback_bytes = bytes;
 						fallback_file = file_path;
 					}
 
-					bytes.clear();
+					bytes.reset();
 				}
 
 				return font_found;
@@ -326,18 +366,18 @@ namespace rsx
 
 			if (!font_found)
 			{
-				if (fallback_bytes.empty())
+				if (!fallback_bytes)
 				{
 					fmt::throw_exception("Failed to initialize font for character 0x%x on codepage %d.\nLookup dirs:\n%s\nTarget fonts:\n%s", static_cast<u32>(c), static_cast<u32>(codepage_id), fmt::merge(fs_settings.lookup_font_dirs, "\n"), fmt::merge(fs_settings.font_names, "\n"));
 				}
 
 				rsx_log.error("Failed to initialize font for character 0x%x on codepage %d. Falling back to font '%s'", static_cast<u32>(c), static_cast<u32>(codepage_id), fallback_file);
-				bytes = std::move(fallback_bytes);
+				bytes = fallback_bytes;
 			}
 
 			codepage_cache.page = nullptr;
 			auto page = std::make_unique<codepage>();
-			page->initialize_glyphs(codepage_id, size_px, bytes);
+			page->initialize_glyphs(codepage_id, size_px, *bytes);
 			page->sampler_z = static_cast<f32>(m_glyph_map.size());
 
 			auto ret = page.get();
