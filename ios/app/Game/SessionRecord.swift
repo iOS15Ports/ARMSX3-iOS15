@@ -28,6 +28,8 @@ import GameController
     private var padLastMask: UInt32 = 0
     private var padLastNonzeroMask: UInt32 = 0
     private var padCrossPresses = 0
+    // Rising-edge count per pad bit (Rpcs3PadButton raw value), so a dead button is visible per key.
+    private var padPresses: [Int] = Array(repeating: 0, count: 17)
     private var stopStatus: Int?
 
     private init() {}
@@ -37,6 +39,8 @@ import GameController
         guard active else { return }
         if status == 0 {
             if mask & 0x10 != 0 && padLastMask & 0x10 == 0 { padCrossPresses += 1 }
+            let risen = mask & ~padLastMask
+            for bit in 0..<17 where risen & (1 << UInt32(bit)) != 0 { padPresses[bit] += 1 }
             padLastMask = mask
             if mask != 0 { padLastNonzeroMask = mask }
         }
@@ -67,6 +71,7 @@ import GameController
         padLastMask = 0
         padLastNonzeroMask = 0
         padCrossPresses = 0
+        padPresses = Array(repeating: 0, count: 17)
         stopStatus = nil
         await sampleFrames()
         write(rotate: true)
@@ -132,6 +137,7 @@ import GameController
             "pad_last_mask": padLastMask,
             "pad_last_nonzero_mask": padLastNonzeroMask,
             "pad_cross_presses": padCrossPresses,
+            "pad_presses_by_bit": padPresses,
             "controller_connected": !GCController.controllers().isEmpty,
             "audio_session_active": Rpcs3Bridge.audioSessionActive(),
             "stop_status": stopStatus.map { $0 as Any } ?? NSNull(),
