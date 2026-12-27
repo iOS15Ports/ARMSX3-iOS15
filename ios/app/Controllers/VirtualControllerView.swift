@@ -189,8 +189,7 @@ struct VirtualControllerView: View {
         .compatOnGeometryChange(for: CGSize.self) { $0.size } action: { padSize = $0 }
         .onBookFoldChange { bookFold = $0 }
         .coordinateSpace(name: Self.space)
-        // Background so the representable is sized to the pad exactly (an overlay
-        // representable can be sized to its intrinsic size, i.e. zero, on iOS 15);
+        // Background so the representable is sized to the pad exactly;
         // PadTouchSurface brings its UIKit view to the front of the hosting
         // container so button touches reach it. hitTest passes stick areas
         // through to the stick DragGestures underneath.
@@ -706,11 +705,6 @@ private struct PadTouchSurface: UIViewRepresentable {
             container.bringSubviewToFront(view)
             SessionRecord.shared.noteTouchSurface(frame: view.frame, interaction: view.isUserInteractionEnabled)
         }
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: PadTouchView, context: Context) -> CGSize? {
-        // Fill the pad exactly; never collapse to intrinsic (zero) size.
-        CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
     }
 }
 
