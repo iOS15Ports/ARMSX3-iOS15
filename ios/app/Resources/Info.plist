@@ -18,9 +18,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.0.13</string>
+	<string>0.0.14</string>
 	<key>CFBundleVersion</key>
-	<string>21</string>
+	<string>22</string>
 
 	<!-- Makes the app's documents visible under Files and over a Finder connection, since a sideloaded container is otherwise unreachable. -->
 	<key>UIFileSharingEnabled</key>

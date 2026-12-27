@@ -107,7 +107,8 @@ struct GameScreenView: View {
         .background { DuoHingeReader() }
     }
 
-    var body: some View {
+    // Split from body: the whole modifier chain no longer type-checks in reasonable time.
+    private var gameLayers: some View {
         renderArea
             .statusBarHidden()
             .compatPersistentSystemOverlaysHidden()
@@ -125,7 +126,7 @@ struct GameScreenView: View {
                 GeometryReader { area in
                     let inset = area.safeAreaInsets, even = min(inset.leading, inset.trailing)
                     if showPad {
-                        VirtualControllerView(serial: game.serial)
+                        VirtualControllerView(serial: game.serial, touchSurface: false)
                             .padding(.leading, even - inset.leading)  // ≤ 0: reaches into the wider side's inset
                             .padding(.trailing, even - inset.trailing)
                             // Tabletop: the pad keeps to the bottom leaf; its stack already sits at the bottom.
@@ -177,6 +178,11 @@ struct GameScreenView: View {
             .overlay {
                 if resumePrompt { resumePanel }
             }
+            .overlay { padTouchOverlay }
+    }
+
+    var body: some View {
+        gameLayers
             .alert("Couldn't save. Stop anyway?", isPresented: $exitFailed) {
                 Button("Stop anyway", role: .destructive) { stop() }
                 Button("Keep playing", role: .cancel) {
@@ -397,6 +403,26 @@ struct GameScreenView: View {
                 if phase == .background { stopRecordingAutomatically(inBackground: true) }
                 if phase != .active, bootStatus == 0 { PadSnapshot.shared.reset() }
             }
+    }
+
+    // Topmost, above banner, menu button and panels: its hitTest claims
+    // button regions only and passes everything else, so nothing above
+    // the pad loses a touch. Behind the render view in UIKit subview
+    // order, button touches never arrived while the sticks' SwiftUI
+    // gestures kept working. Same geometry as the pad overlay, so the
+    // surface shares the pad's coordinate origin.
+    @ViewBuilder private var padTouchOverlay: some View {
+        if showPad {
+            GeometryReader { area in
+                let inset = area.safeAreaInsets, even = min(inset.leading, inset.trailing)
+                PadTouchSurface(enabled: !resumePrompt && !session.restartPending && !exitSaving)
+                    .frame(width: area.size.width, height: area.size.height)
+                    .padding(.leading, even - inset.leading)
+                    .padding(.trailing, even - inset.trailing)
+                    .padding(.top, area.tabletopFold()?.maxY ?? 0)
+                    .frame(width: area.size.width, height: area.size.height)
+            }
+        }
     }
 
     @ViewBuilder private var banner: some View {

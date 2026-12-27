@@ -83,6 +83,9 @@ struct VirtualControllerView: View {
 
     // The game whose layout the pad draws; nil draws the shared one.
     var serial: String?
+    // The game screen hosts the touch surface itself, as its topmost overlay;
+    // the layout editor leaves it here, behind its own gestures.
+    var touchSurface = true
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.padEditor) private var editor
@@ -189,11 +192,13 @@ struct VirtualControllerView: View {
         .compatOnGeometryChange(for: CGSize.self) { $0.size } action: { padSize = $0 }
         .onBookFoldChange { bookFold = $0 }
         .coordinateSpace(name: Self.space)
-        // Background so the representable is sized to the pad exactly;
-        // PadTouchSurface brings its UIKit view to the front of the hosting
-        // container so button touches reach it. hitTest passes stick areas
-        // through to the stick DragGestures underneath.
-        .background { PadTouchSurface() }
+        // Background so the representable is sized to the pad exactly. The
+        // game screen turns this off and overlays the surface above every
+        // other layer instead: a background representable's UIKit subview
+        // order against the full-screen render view is not SwiftUI's overlay
+        // order, and when it lands behind, button touches die while the
+        // sticks' SwiftUI gestures keep working.
+        .background { if touchSurface { PadTouchSurface() } }
         .onPreferenceChange(PadArtFrames.self) { frames in
             MainActor.assumeIsolated { PadTouches.shared.layout(frames, clusters: Self.clusters(layout)) }
         }
@@ -546,10 +551,16 @@ private struct PadPieceView<Content: View>: View {
         }
     }
 
-    private func claims(_ point: CGPoint) -> Bool {
+    // A button or motion region: what the touch surface claims for itself.
+    // Everything else passes through to the sticks, the menu button, the
+    // aim/move areas and any panel above the pad.
+    func claimsPad(_ point: CGPoint) -> Bool {
         tracker.clusters.contains { PadHit.covers($0, point) }
             || motionTracker.clusters.contains { PadHit.covers($0, point) }
-            || sticks.values.contains { $0.contains(point) }
+    }
+
+    private func claims(_ point: CGPoint) -> Bool {
+        claimsPad(point) || sticks.values.contains { $0.contains(point) }
     }
 
     func liftAll() {
@@ -689,22 +700,17 @@ struct PadPieceFrames: PreferenceKey {
     }
 }
 
-private struct PadTouchSurface: UIViewRepresentable {
+struct PadTouchSurface: UIViewRepresentable {
+    var enabled = true
+
     func makeUIView(context: Context) -> PadTouchView {
         PadTouchView()
     }
 
     // The editor's own gestures take the touches unless it is in try mode.
     func updateUIView(_ view: PadTouchView, context: Context) {
-        view.isUserInteractionEnabled = context.environment.padEditor?.trying ?? true
-        // SwiftUI hosting subviews sit over a background representable and
-        // swallow button touches; keep the touch view frontmost in its
-        // container. Deferred: updateUIView runs during SwiftUI layout.
-        DispatchQueue.main.async { [weak view] in
-            guard let view, let container = view.superview else { return }
-            container.bringSubviewToFront(view)
-            SessionRecord.shared.noteTouchSurface(frame: view.frame, interaction: view.isUserInteractionEnabled)
-        }
+        view.isUserInteractionEnabled = enabled && (context.environment.padEditor?.trying ?? true)
+        view.assertFront()
     }
 }
 
@@ -720,11 +726,51 @@ final class PadTouchView: UIView {
         isMultipleTouchEnabled = true
     }
 
-    // Claim every touch except on a stick, whose DragGesture lives underneath.
+    // Claim only button and motion regions. Sticks keep their SwiftUI
+    // DragGestures, and the menu button, banners, panels and aim/move
+    // areas above or below the pad keep theirs, so this view is safe
+    // frontmost. Claiming everything made its UIKit subview order against
+    // the full-screen render view decide whether buttons lived at all.
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard isUserInteractionEnabled, bounds.contains(point) else { return nil }
-        if PadTouches.shared.sticks.values.contains(where: { $0.contains(point) }) { return nil }
-        return self
+        return PadTouches.shared.claimsPad(point) ? self : nil
+    }
+
+    // SwiftUI does not promise representable subviews keep overlay order:
+    // a later layout pass can reinsert this view behind the render view,
+    // after which no updateUIView follows to fix it. Re-assert on every
+    // move and layout, walking each ancestor to the front of its parent
+    // but never reordering the window itself, so alerts and sheets stay
+    // above the game. Deferred: these run during SwiftUI layout.
+    func assertFront() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            var view: UIView = self
+            while let parent = view.superview, !(parent is UIWindow) {
+                if parent.subviews.last !== view { parent.bringSubviewToFront(view) }
+                view = parent
+            }
+            SessionRecord.shared.noteTouchSurface(
+                frame: frame, interaction: isUserInteractionEnabled,
+                front: superview?.subviews.last === self,
+                index: superview?.subviews.firstIndex(of: self) ?? -1,
+                siblings: superview?.subviews.count ?? 0)
+        }
+    }
+
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        if superview != nil { assertFront() }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { assertFront() }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        assertFront()
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {

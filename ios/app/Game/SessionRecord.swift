@@ -39,6 +39,9 @@ import GameController
     private var padSurfaceW = -1.0
     private var padSurfaceH = -1.0
     private var padSurfaceInteraction = false
+    private var padSurfaceFront = false
+    private var padSurfaceIndex = -1
+    private var padSurfaceSiblings = 0
     private var stopStatus: Int?
 
     private init() {}
@@ -68,10 +71,13 @@ import GameController
         if let point { padLastTouchX = Double(point.x); padLastTouchY = Double(point.y) }
     }
 
-    func noteTouchSurface(frame: CGRect, interaction: Bool) {
+    func noteTouchSurface(frame: CGRect, interaction: Bool, front: Bool, index: Int, siblings: Int) {
         padSurfaceW = Double(frame.width)
         padSurfaceH = Double(frame.height)
         padSurfaceInteraction = interaction
+        padSurfaceFront = front
+        padSurfaceIndex = index
+        padSurfaceSiblings = siblings
     }
 
     func countTouchHit(_ count: Int, frames: Int) {
@@ -175,11 +181,14 @@ import GameController
             "pad_frames_count": padFramesCount,
             "pad_last_touch_x": padLastTouchX,
             "pad_last_touch_y": padLastTouchY,
-            "pad_diag_v": 2,
+            "pad_diag_v": 3,
             "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
             "pad_surface_w": padSurfaceW,
             "pad_surface_h": padSurfaceH,
             "pad_surface_interaction": padSurfaceInteraction,
+            "pad_surface_front": padSurfaceFront,
+            "pad_surface_index": padSurfaceIndex,
+            "pad_surface_siblings": padSurfaceSiblings,
             "controller_connected": !GCController.controllers().isEmpty,
             "audio_session_active": Rpcs3Bridge.audioSessionActive(),
             "stop_status": stopStatus.map { $0 as Any } ?? NSNull(),
