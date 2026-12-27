@@ -2,6 +2,7 @@
 
 #include "rpcs3_ios_abi_internal.h"
 #include "game_exit.h"
+#include "localized_strings.h"
 
 #if defined(__APPLE__)
 #include <os/log.h>
@@ -388,6 +389,13 @@ Rpcs3IOS_Status Rpcs3IOS_Initialize(void)
 		for (const auto& [path, value] : k_seed_defaults)
 		{
 			seeds.emplace_back(path, value);
+		}
+		// The guest's own system language follows the app's, so system dialogs and games
+		// that ask the console speak Chinese on a Chinese phone. Seeded like the rest:
+		// once, and only while it still holds the core's English default.
+		if (armsx3::bridge::preferred_chinese())
+		{
+			seeds.emplace_back("System@@Language", "Chinese (Simplified)");
 		}
 		armsx3::bridge::settings::seed_defaults(seeds);
 	}
