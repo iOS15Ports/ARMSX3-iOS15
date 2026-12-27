@@ -136,6 +136,9 @@ struct GameScreenView: View {
                     }
                 }
             }
+            // Above the pad, below banner, menu button and menu layer: the
+            // surface's content shape claims button regions only.
+            .overlay { padTouchOverlay }
             .overlay {
                 if showShortcutHelp && controllerConnected && !menuOpen {
                     GameplayControllerShortcutHelpOverlay(settings: SettingsStore.shared, controllerInput: controllerInput)
@@ -178,7 +181,6 @@ struct GameScreenView: View {
             .overlay {
                 if resumePrompt { resumePanel }
             }
-            .overlay { padTouchOverlay }
     }
 
     var body: some View {
@@ -405,17 +407,19 @@ struct GameScreenView: View {
             }
     }
 
-    // Topmost, above banner, menu button and panels: its hitTest claims
-    // button regions only and passes everything else, so nothing above
-    // the pad loses a touch. Behind the render view in UIKit subview
-    // order, button touches never arrived while the sticks' SwiftUI
-    // gestures kept working. Same geometry as the pad overlay, so the
-    // surface shares the pad's coordinate origin.
+    // Above the pad and below the banner, menu button and menu layer.
+    // Behind the render view in UIKit subview order, button touches never
+    // arrived while the sticks' SwiftUI gestures kept working; topmost
+    // with only a hitTest gate, SwiftUI still hit the full-screen frame
+    // and the sticks and menu button died. The content shape is the gate
+    // SwiftUI honours: button regions only, everything else falls through
+    // to the sticks below and the menu above. Same geometry as the pad
+    // overlay, so the surface shares the pad's coordinate origin.
     @ViewBuilder private var padTouchOverlay: some View {
         if showPad {
             GeometryReader { area in
                 let inset = area.safeAreaInsets, even = min(inset.leading, inset.trailing)
-                PadTouchSurface(enabled: !resumePrompt && !session.restartPending && !exitSaving)
+                PadTouchClaimedSurface(enabled: !resumePrompt && !session.restartPending && !exitSaving)
                     .frame(width: area.size.width, height: area.size.height)
                     .padding(.leading, even - inset.leading)
                     .padding(.trailing, even - inset.trailing)

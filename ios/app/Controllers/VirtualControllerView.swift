@@ -479,6 +479,7 @@ private struct PadPieceView<Content: View>: View {
     private var tracker = PadTouchTracker<ObjectIdentifier, Rpcs3PadButton>()
     // Motion pieces play a motion instead of pressing a button, so they keep a tracker of their own.
     @Published private(set) var heldMotions: Set<MotionGesture> = []
+    @Published private(set) var motionFrames: [MotionGesture: CGRect] = [:]
     private var motionTracker = PadTouchTracker<ObjectIdentifier, MotionGesture>()
     private let haptic = UIImpactFeedbackGenerator(style: .light)
     private var aiming = Set<ObjectIdentifier>()
@@ -504,6 +505,7 @@ private struct PadPieceView<Content: View>: View {
     }
 
     func layoutMotions(_ frames: [MotionGesture: CGRect]) {
+        motionFrames = frames
         motionTracker.clusters = frames.isEmpty ? [] : [PadCluster(rule: .nearest, art: frames)]
     }
 
@@ -550,6 +552,13 @@ private struct PadPieceView<Content: View>: View {
     // A button or motion region: what the touch surface claims for itself.
     // Everything else passes through to the sticks, the menu button, the
     // aim/move areas and any panel above the pad.
+    // The regions the touch surface may claim, for its SwiftUI content shape:
+    // SwiftUI hits a representable by frame, so without the shape the full-screen
+    // surface swallows the sticks and menu button below it, hitTest or not.
+    var claimedRegions: [CGRect] {
+        frames.values.map(PadHit.region) + motionFrames.values.map(PadHit.region)
+    }
+
     func claimsPad(_ point: CGPoint) -> Bool {
         tracker.clusters.contains { PadHit.covers($0, point) }
             || motionTracker.clusters.contains { PadHit.covers($0, point) }
@@ -693,6 +702,29 @@ struct PadPieceFrames: PreferenceKey {
 
     static func reduce(value: inout [PadPiece: CGRect], nextValue: () -> [PadPiece: CGRect]) {
         value.merge(nextValue()) { $1 }
+    }
+}
+
+// The surface with its SwiftUI hit shape cut to the button regions, so
+// touches on the sticks, menu button and panels fall through to them.
+// Observing PadTouches keeps the shape current as the layout moves.
+struct PadTouchClaimedSurface: View {
+    @ObservedObject private var touches = PadTouches.shared
+    var enabled = true
+
+    var body: some View {
+        PadTouchSurface(enabled: enabled)
+            .contentShape(PadClaimedShape(regions: touches.claimedRegions))
+    }
+}
+
+struct PadClaimedShape: Shape {
+    let regions: [CGRect]
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        for region in regions { path.addRect(region) }
+        return path
     }
 }
 
