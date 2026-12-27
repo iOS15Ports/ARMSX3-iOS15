@@ -300,4 +300,19 @@ namespace mtl
 
 		auto operator<=>(const pipeline_key&) const = default;
 	};
+
+	template <typename Shader>
+	std::optional<pipeline_key> prepare_pipeline(const Shader& vertex, const Shader& fragment, const framebuffer& bound)
+	{
+		if (!vertex.resource || !fragment.resource || vertex.layout.fragment_outputs || (fragment.layout.varyings & ~vertex.layout.varyings) ||
+			fragment.layout.fragment_outputs != 1 || !bound[0].address)
+			return std::nullopt;
+
+		pipeline_key key{};
+		key.vertex_shader = vertex.key.hash();
+		key.fragment_shader = fragment.key.hash();
+		key.colors[0] = bound[0].format();
+		key.depth = bound.back().format();
+		return key;
+	}
 }

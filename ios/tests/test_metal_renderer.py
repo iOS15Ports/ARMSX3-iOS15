@@ -334,15 +334,272 @@ int main()
 """
 
 
+SHADER_DRIVER = r"""
+#include "MTLShader.h"
+#include "MTLSurface.h"
+#include "Emu/RSX/Program/RSXFragmentProgram.h"
+#include "Emu/RSX/Program/RSXVertexProgram.h"
+#include <cassert>
+
+namespace utils { u64 _get_main_tid() { return 0; } }
+
+using namespace mtl::shader;
+using words = std::vector<u32>;
+constexpr state vp{stage::vertex, CELL_GCM_ATTRIB_OUTPUT_MASK_TEX0};
+constexpr state fp{stage::fragment, 0, CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS, 1 << 5};
+constexpr u32 vin = 0x1b02, vc = 0x1b03, fin = 0x1c801, fc = 0x1c802;
+
+words vertex(u32 op, u32 dst = 0, u32 attr = 0, u32 first = vin, u32 second = vin, u32 third = vin)
+{
+	return {0x401f9c00, (op << 22) | (attr << 8) | (first >> 9),
+		(first << 23) | (second << 6) | (third >> 11), (third << 21) | 0x1ff81 | (dst << 2)};
+}
+
+u32 guest(u32 word)
+{
+	return ((word >> 8) & 0x00ff00ff) | ((word << 8) & 0xff00ff00);
+}
+
+words fragment(u32 op, u32 attr = 4, u32 first = fin, u32 second = fin, u32 third = fin)
+{
+	return {guest(((op & 63) << 24) | (5 << 17) | (attr << 13) | 0x1e01),
+		guest(first | (7 << 18)), guest(second | ((op >> 6) << 31)), guest(third)};
+}
+
+void append(words& dst, const words& src)
+{
+	dst.insert(dst.end(), src.begin(), src.end());
+}
+
+void rejected(state config, const words& code)
+{
+	const auto result = program(config, code).translate();
+	assert(!result.error.empty() && result.source.empty() && !result.layout.vertex_inputs && !result.layout.varyings);
+	assert(!result.layout.fragment_outputs && !result.layout.texture_samplers && result.layout.constant_offsets.empty());
+}
+
+void test_pair()
+{
+	auto positions = vertex(RSX_VEC_OPCODE_MOV);
+	positions[3] &= ~1u;
+	append(positions, vertex(RSX_VEC_OPCODE_MOV, 7, 8));
+	auto sample = fragment(RSX_FP_OPCODE_TEX);
+	sample[0] ^= guest(3);
+	append(sample, fragment(RSX_FP_OPCODE_MUL, 0, 0x1c804, fc));
+	append(sample, {0xffffffff, 0x0000803f, 0, 0});
+	const program vertex_key(vp, positions), fragment_key(fp, sample);
+	const auto vert = vertex_key.translate();
+	const auto frag = fragment_key.translate();
+	assert(vert.error.empty() && frag.error.empty());
+	assert(vert.layout.vertex_inputs == 0x101 && vert.layout.varyings == 16 && frag.layout.varyings == 16);
+	assert(frag.layout.fragment_outputs == 1 && frag.layout.texture_samplers == (1 << 5));
+	assert(frag.layout.constant_offsets == words{32} && bindings::constant_buffer == 0);
+	assert(vert.source == R"msl(#include <metal_stdlib>
+using namespace metal;
+struct Attributes {
+    float4 a0 [[attribute(0)]];
+    float4 a8 [[attribute(8)]];
+};
+struct Varyings {
+    float4 position [[position]];
+    float4 v4 [[user(v4)]];
+};
+vertex Varyings rsx_vertex(Attributes attrs [[stage_in]])
+{
+    Varyings result;
+    result.v4 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    result.position = attrs.a0;
+    result.v4 = attrs.a8;
+    return result;
+}
+)msl");
+	assert(frag.source == R"msl(#include <metal_stdlib>
+using namespace metal;
+struct Varyings {
+    float4 v4 [[user(v4)]];
+};
+struct Colors { float4 color [[color(0)]]; };
+fragment Colors rsx_fragment(Varyings values [[stage_in]], constant float4* constants [[buffer(0)]], texture2d<float> tex5 [[texture(5)]], sampler samp5 [[sampler(5)]])
+{
+    float4 r1 = float4(0.0f);
+    r1 = tex5.sample(samp5, (values.v4).xy);
+    float4 r0 = float4(0.0f);
+    r0 = (r1 * constants[0]);
+    return Colors{r0};
+}
+)msl");
+	auto config = fp;
+	config.textures_2d = 0;
+	rejected(config, sample);
+	assert(program(config, sample).hash() != fragment_key.hash());
+	config.textures_2d = 0xffff;
+	assert(program(config, sample) == fragment_key);
+	config.texcoord_2d = 1;
+	assert(program(config, sample).translate().error.empty());
+	rejected(config, fragment(RSX_FP_OPCODE_MOV));
+	config.fragment_control |= CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT;
+	rejected(config, sample);
+	rejected({stage::vertex}, positions);
+	assert(program({stage::vertex}, positions).hash() != vertex_key.hash());
+
+	function_cache<int> cache;
+	u32 calls = 0;
+	auto compile = [&](stage type, const std::string& source, std::string&)
+	{
+		++calls;
+		assert(source == (type == stage::vertex ? vert.source : frag.source));
+		return 1;
+	};
+	const auto& vs = cache.get(vertex_key, compile);
+	const auto& fs = cache.get(fragment_key, compile);
+	sample.back() = 1234;
+	append(sample, fragment(RSX_FP_OPCODE_KIL));
+	assert(program(fp, sample) == fragment_key && &cache.get({fp, sample}, compile) == &fs && calls == 2);
+	mtl::framebuffer bound{};
+	assert(!mtl::prepare_pipeline(vs, fs, bound));
+	bound[0] = {rsx::constants::local_mem_base, 16, 4, 1, rsx::surface_color_format::a8r8g8b8};
+	const auto pair = mtl::prepare_pipeline(vs, fs, bound);
+	assert(pair && pair->vertex_shader == vertex_key.hash() && pair->fragment_shader == fragment_key.hash());
+	assert(pair->colors[0] == mtl::pixel_format::bgra8 && pair->depth == mtl::pixel_format::invalid);
+	assert(!mtl::prepare_pipeline(fs, fs, bound));
+	auto mismatch = fs;
+	mismatch.layout.varyings |= 2;
+	assert(!mtl::prepare_pipeline(vs, mismatch, bound));
+	const auto& bad = cache.get({fp, fragment(RSX_FP_OPCODE_KIL)}, compile);
+	assert(!bad.resource && !bad.error.empty() && calls == 2 && !mtl::prepare_pipeline(vs, bad, bound));
+}
+
+void test_instructions()
+{
+	for (u32 opcode = 1; opcode < 32; ++opcode)
+	{
+		const bool accepted = opcode <= 5 || opcode == 7 || opcode == 9 || opcode == 10 || opcode == 14 || opcode == 15;
+		assert(program(vp, vertex(opcode)).translate().error.empty() == accepted);
+		auto scalar = vertex(RSX_VEC_OPCODE_MOV);
+		scalar[1] |= opcode << 27;
+		rejected(vp, scalar);
+	}
+	for (u32 opcode = 1; opcode < 128; ++opcode)
+	{
+		const bool accepted = opcode <= 6 || opcode == 8 || opcode == 9 || opcode == 16 || opcode == 17 || opcode == 23;
+		assert(program(fp, fragment(opcode)).translate().error.empty() == accepted);
+	}
+	auto matrix = vertex(RSX_VEC_OPCODE_NOP);
+	matrix[3] &= ~1u;
+	for (u32 lane = 0; lane < 4; ++lane)
+	{
+		auto dot = vertex(RSX_VEC_OPCODE_DP4, 0, 3, vin, vc);
+		dot[1] |= (12 + lane) << 12;
+		dot[3] = (dot[3] & ~0x1e001u) | (1u << (16 - lane)) | (lane == 3);
+		append(matrix, dot);
+	}
+	const auto transform = program(vp, matrix).translate();
+	assert(transform.layout.constant_offsets == words({192, 208, 224, 240}));
+	assert(transform.source.find("result.position.z = (float4(dot(attrs.a3, constants[2]))).z;") != std::string::npos);
+	auto add = vertex(RSX_VEC_OPCODE_ADD, 0, 1, 0x10002, vin, vc);
+	add[0] |= (1 << 21) | (1 << 26);
+	assert(program(vp, add).translate().source.find("saturate(((-fabs(attrs.a1.xxxx)) + constants[0]))") != std::string::npos);
+	add[1] |= 468 << 12;
+	rejected(vp, add);
+	auto temp = vertex(RSX_VEC_OPCODE_MOV);
+	temp[0] &= ~(63u << 15);
+	temp[3] &= ~1u;
+	append(temp, vertex(RSX_VEC_OPCODE_MAD, 0, 2, 0x1b01, vc, vin));
+	assert(program(vp, temp).translate().source.find("fma(r0, constants[0], attrs.a2)") != std::string::npos);
+	auto color = fragment(RSX_FP_OPCODE_ADD, 1, fin, fc);
+	append(color, {0, 0, 0, 0});
+	assert(program(fp, color).translate().source.find("(saturate(values.v1) + constants[0])") != std::string::npos);
+	color[0] |= guest(1 << 7);
+	rejected(fp, color);
+	assert(program({stage::fragment}, color).translate().source.find("float4(half4((saturate(values.v1) + constants[0])))") != std::string::npos);
+	auto nop = fragment(RSX_FP_OPCODE_NOP, 0, fin, fin, fc);
+	nop[0] &= ~guest(1);
+	append(nop, fragment(RSX_FP_OPCODE_KIL));
+	append(nop, fragment(RSX_FP_OPCODE_DP3, 4, fc, fc));
+	append(nop, {0, 0, 0, 0});
+	const auto dot = program(fp, nop).translate();
+	assert(dot.layout.constant_offsets == words{48} && dot.source.find("dot((constants[0]).xyz, (constants[0]).xyz)") != std::string::npos);
+}
+
+void test_rejection()
+{
+	rejected(vp, {});
+	rejected(fp, {0, 1, 2});
+	rejected(vp, vertex(RSX_VEC_OPCODE_NOP));
+	rejected(fp, fragment(RSX_FP_OPCODE_NOP));
+	rejected(vp, vertex(RSX_VEC_OPCODE_MOV, 7));
+	rejected(vp, vertex(RSX_VEC_OPCODE_MOV, 0, 0, 1));
+	rejected(vp, vertex(RSX_VEC_OPCODE_MOV, 0, 0, vin, 0));
+	rejected(fp, fragment(RSX_FP_OPCODE_MOV, 0, fc));
+	rejected(fp, fragment(RSX_FP_OPCODE_MOV, 4, 0));
+	rejected(fp, fragment(RSX_FP_OPCODE_MOV, 4, 3));
+	rejected(fp, fragment(RSX_FP_OPCODE_MOV, 15));
+	auto position = vertex(RSX_VEC_OPCODE_MOV);
+	position[3] |= 2;
+	rejected(vp, position);
+	position[3] &= ~3u;
+	rejected(vp, position);
+	auto color = fragment(RSX_FP_OPCODE_MOV);
+	for (const auto& [index, bits] : std::array<std::pair<u32, u32>, 7>{{
+		{0, 1u << 9}, {0, 1u << 30}, {0, 63u << 1}, {1, 1u << 18}, {2, 1u << 28}, {3, 1u << 30}, {3, 1u << 31}}})
+	{
+		auto bad = color;
+		bad[index] ^= guest(bits);
+		rejected(fp, bad);
+	}
+	words long_fp(fragment_bytes / 4 - 4);
+	append(long_fp, color);
+	assert(program(fp, long_fp).translate().error.empty());
+	long_fp.insert(long_fp.begin(), 4, 0);
+	rejected(fp, long_fp);
+	words long_vp(rsx::max_vertex_program_instructions * 4);
+	append(long_vp, vertex(RSX_VEC_OPCODE_MOV));
+	rejected(vp, long_vp);
+}
+
+void test_eviction()
+{
+	function_cache<int> cache;
+	int calls = 0;
+	const auto load = [&](u32 constant)
+	{
+		auto code = vertex(RSX_VEC_OPCODE_MOV, 0, 0, vc);
+		code[1] |= constant << 12;
+		return cache.get({vp, code}, [&](stage, const std::string&, std::string&) { return ++calls; }).resource;
+	};
+	constexpr int limit = function_cache<int>::limit;
+	for (int index = 0; index < limit; ++index) assert(load(index) == index + 1);
+	assert(load(0) == 1 && load(limit) == limit + 1);
+	assert(load(0) == 1 && load(1) == limit + 2);
+	const auto fail = [&](stage, const std::string&, std::string&) { ++calls; return 0; };
+	for (int index = 0; index < 2; ++index)
+	{
+		const auto& failed = cache.get({fp, fragment(RSX_FP_OPCODE_MOV)}, fail);
+		assert(!failed.resource && !failed.error.empty());
+	}
+	assert(calls == limit + 3);
+}
+
+int main()
+{
+	test_pair();
+	test_instructions();
+	test_rejection();
+	test_eviction();
+}
+"""
+
+
 class MetalLogic(unittest.TestCase):
-    def run_driver(self, source):
+    def run_driver(self, source, *sources):
         compiler = shutil.which("c++")
         if not compiler:
             self.skipTest("no host C++ compiler")
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "metal_logic"
-            args = [compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(EMU / "RSX/MTL"),
-                    "-isystem", str(EMU.parent), "-isystem", str(EMU.parents[1]), "-x", "c++", "-", "-o", str(binary)]
+            standard = "gnu++20" if sources else "c++20"
+            args = [compiler, f"-std={standard}", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(EMU / "RSX/MTL"),
+                    "-isystem", str(EMU.parent), "-isystem", str(EMU.parents[1]), *sources, "-x", "c++", "-", "-o", str(binary)]
             built = subprocess.run(args, input=source, capture_output=True, text=True, timeout=60)
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
@@ -353,6 +610,9 @@ class MetalLogic(unittest.TestCase):
 
     def test_surface_binding_cache_and_clear_masks(self):
         self.run_driver(SURFACE_DRIVER)
+
+    def test_shader_translation_bindings_and_cache(self):
+        self.run_driver(SHADER_DRIVER, str(EMU / "RSX/MTL/MTLShader.cpp"))
 
 
 class RendererSelection(unittest.TestCase):

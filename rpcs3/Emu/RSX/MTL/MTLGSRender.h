@@ -18,6 +18,7 @@ public:
 	rsx::device_status check_device_status() const override;
 	std::unique_ptr<rsx::context_resources> create_context_resources(rsx::context*) override { return std::make_unique<rsx::context_resources>(); }
 	bool can_draw() const override { return false; }
+	void begin_draw() override;
 	bool on_framebuffer_bound(const rsx::framebuffer_layout& layout) override;
 	bool is_framebuffer_bound() const override;
 	void clear() override;

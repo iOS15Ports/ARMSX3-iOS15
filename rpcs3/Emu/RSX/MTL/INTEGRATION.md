@@ -4,10 +4,11 @@
 Metal can show a cached color target cleared by RSX or an image already in
 guest local memory. Without draws or GPU-to-guest writeback, valid buffers can
 still be black, stale or incomplete. `can_draw()` stays false, `emit_geometry()`
-is empty and the backend advertises no optional capabilities. There are no
-guest shaders, overlays, screenshot readback or calls into Vulkan/MoltenVK.
+is empty and the backend advertises no optional capabilities. Metal can now
+translate and compile a subset of guest shaders, **not execute them**. There
+are no overlays, screenshot readback or calls into Vulkan/MoltenVK.
 
-## Stage 3 status
+## Stage 4 status
 
 Wired in source; an Apple build and device validation are still required.
 Vulkan remains the iOS default. Choose **Settings → Renderer → Renderer →
@@ -82,10 +83,72 @@ must be texel-aligned and the last visible byte must fit in local memory.
   captures cannot read Metal-only clears. Direct CPU writes can bypass the
   hooks: three guest pixel samples (first, middle, last) detect some changes
   before color reuse, **not** arbitrary or concurrent writes.
-- The empty render-pipeline map keys vertex and fragment IDs, attachment
-  formats, blend and depth/stencil state. Add vertex layout, sample count and
-  shader variants before using it for draws. The scanout compute pipeline is
-  independent and never runs a guest program.
+- The scanout compute pipeline is independent of guest shaders.
+
+## Guest shaders (compile only)
+
+`core_renderer::begin()` binds the framebuffer and calls `begin_draw()` before
+the draw gate. `should_skip_draw()` skips the normal `resolve_programs()` path,
+so `ctx.program` is not a current resolved pair. Metal reads the register file
+without consuming dirty bits, uploading textures or forcing the core analyzers
+to walk untrusted memory. It takes VP words from `transform_program_start()`
+through at most the end of the 544-slot transform store. FP must be 16-byte
+aligned and local. Copy at most 4096 bytes (256 slots including literals),
+rounded down at the local-memory limit, with `vm::try_access`. No guest pointer
+is cached. This is a snapshot, not synchronization against concurrent writes.
+
+`MTLShader` takes spans of native VP words or raw FP guest words plus state.
+It uses the RSX program headers' field definitions and opcodes. FP words swap
+the bytes within each halfword; any literal source on a non-flow instruction,
+even on NOP, consumes **one** extra 16-byte slot. A complete END is mandatory.
+Only linear, unconditional programs are supported. Percentages count named
+opcode slots in `RSXVertexProgram.h` and `Assembler/FPOpcodes.h`, including
+NOP, excluding holes and the two emulator-only OR16 opcodes. They measure
+neither instruction variants nor game compatibility.
+
+| Engine | Accepted | Named slots |
+| --- | --- | --- |
+| VP vector | NOP, MOV, MUL, ADD, MAD, DP3, DP4, MIN, MAX, FRC, FLR | 11/24 (45.83%) |
+| VP scalar | NOP only | 1/21 (4.76%) |
+| FP | NOP, MOV, MUL, ADD, MAD, DP3, DP4, MIN, MAX, FRC, FLR, TEX | 12/67 (17.91%) |
+
+- `rsx_vertex`: float4 `[[attribute(n)]]` for each used input 0–15. VP R0–31,
+  direct constants 0–467, vector masks, swizzle, abs/negate, saturation and
+  simultaneous temp/result writes. ADD uses sources 0 and **2**, FP ADD 0 and 1.
+  Require all four position lanes in o0. Position is raw shader output; viewport,
+  clip space conversion and RSX vertex fetch are future draw work.
+- Enabled o1/o2 → COL0/1, o7–o15 → TEX0–8. The `varyings` mask and `[[user(vN)]]`
+  use FP attribute numbers 1, 2 and 4–12. Partial varyings start at (0,0,0,1).
+  FP clamps color inputs. A 2D coordinate override is accepted only when the
+  instruction reads neither Z nor W after swizzling.
+- `rsx_fragment`: same arithmetic modifiers, one full RGBA export from R0 or
+  H0 to `[[color(0)]]`. All FP temps must use the selected width, indices 0–47.
+  Compute in float and round H writes through `half4`; no bit-exact precision,
+  NaN or denormal guarantees. Undefined temp lanes, mixed widths, conditional
+  execution, CC updates, indirect addressing, flow control, kill, depth exports,
+  extra scaling and precision modifiers are rejected.
+- Both stages reserve `[[buffer(0)]]` when constants are used. Pack float4s
+  in `constant_offsets` order, byte offsets into the transform constant file
+  or the original FP snapshot (same halfword swap for FP data). Bind future
+  vertex streams at other buffer indices. `texture_samplers` is a direct
+  mask: TEX unit N uses both `[[texture(N)]]` and `[[sampler(N)]]`, N=0–15.
+  TEX samples normalized XY with implicit derivatives. The runtime filter
+  accepts enabled 2D A8R8G8B8 with identity remap, no gamma, signed conversion,
+  alpha kill or LOD bias. No constant, attribute, image or sampler is bound yet.
+- Probe only smooth, single-target A with a supported, non-remapped stage 3
+  color attachment. Skip two-sided lighting, user clip planes, point sprites,
+  stipple, alpha test/coverage and sRGB. Failure clears the pending pair and
+  warns at most once per five seconds, without interrupting clears or flips.
+- On a miss `newLibraryWithSource` compiles MSL 2.4 synchronously on the RSX
+  thread; `newFunctionWithName` must also succeed. A 64-entry per-device LRU
+  retains libraries, functions and layouts or negative results until eviction
+  or shutdown. Match the stage, instruction hash and state **and** compare
+  the canonical words/state; literal values and trailing bytes are not code.
+  Compilation and snapshots can still stall a busy guest. Only a compiled
+  pair with matching varyings produces a preliminary `pipeline_key` with both
+  shader hashes and attachment formats. Blend/depth-stencil fields are zero
+  placeholders. The render-PSO map stays empty; complete state, layout, sample
+  count, binding, synchronization and vertex/index submission before drawing.
 
 ## Scanout contract
 
@@ -140,14 +203,23 @@ bash ios/scripts/collect-ios-archives.sh ios-llvm
 Regenerate the app project and build with the same iOS 15.5 target. Apple
 builds use Objective-C++23 for the core, with ARC on the presenter and iOS
 frame bridge. The app already links Metal, QuartzCore and Foundation. The
-presenter compiles its MSL 2.4 conversion kernel at initialization. No bundled
-shader library or newer deployment target is required.
+presenter compiles its MSL 2.4 conversion kernel at initialization and guest
+functions on demand. No bundled library or newer deployment target is required.
 
 ## Device validation and remaining work
 
-Run `python3 ios/tests/test_metal_renderer.py` on a C++20 host. This exercises
+Run `python3 ios/tests/test_metal_renderer.py -v` on a C++20 host. This exercises
 selection, layout, clipping, byte order, scaling, surface keys, guest tags,
-eviction, clear masks and pipeline keys, not the Apple SDK, VM or GPU.
+eviction, clear masks, golden MSL, opcode and malformed-input rejection,
+bindings, mock compile failures and pipeline keys, not the Apple SDK, VM or GPU.
+
+On Apple, enable RSX trace and exercise the test's position/UV VP with its
+TEX5 × inline-constant FP in local memory. Check `compiled guest function` for
+both entries and `prepared guest shader pair` with both hashes. Repeat with
+only literal values changed (no recompile); change VP code (new hash), then
+try KIL, a missing END, mismatched varying and a disabled texture. Verify
+throttled warnings, no stale pair, continued clears/scanout and **zero draws**.
+Exercise more than 64 variants and check eviction, memory and shutdown.
 
 Enable Metal API Validation on device. Select Metal, restart, and verify
 `Guest clears and scanout ready (no draws)`. Use a guest CPU-written pattern with distinct
@@ -176,6 +248,6 @@ Rough effort for one engineer familiar with RSX and Metal, not game compatibilit
 | Bring-up | Apple build, device smoke test, lifecycle and GPU capture | 2–4 days |
 | Textures | Validate guest texture uploads, swizzles and samplers beyond linear display scanout | 2–4 weeks |
 | Surfaces | Track color/depth aliases and cache invalidation; pass guest clear, blit and readback tests | 3–6 weeks |
-| Shaders | Decompile a vertex/fragment subset to MSL 2.4; validate bindings, constants and output | 4–8 weeks |
+| Shaders | Validate compiled subset and bindings; expand precision, control flow, texture and export support | 4–8 weeks |
 | Geometry and pipeline cache | Cache by shader pair, layout, formats, samples and blend state; pass indexed triangle tests before enabling draws | 3–6 weeks |
 | Compatibility | Validate synchronization, queries, MSAA and memory pressure against captures; enable each flag only after tests | 6–12+ weeks |

@@ -660,6 +660,8 @@ if(APPLE)
         RSX/MTL/MTLGSRender.h
         RSX/MTL/MTLGSRender.mm
         RSX/MTL/MTLScanout.h
+        RSX/MTL/MTLShader.cpp
+        RSX/MTL/MTLShader.h
         RSX/MTL/MTLSurface.h
     )
     target_compile_definitions(rpcs3_emu PUBLIC HAVE_METAL=1)

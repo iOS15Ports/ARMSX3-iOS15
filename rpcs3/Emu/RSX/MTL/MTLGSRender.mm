@@ -1,12 +1,14 @@
 #include "stdafx.h"
 #include "MTLGSRender.h"
 #include "MTLScanout.h"
+#include "MTLShader.h"
 #include "MTLSurface.h"
 #include "Emu/Cell/Modules/cellVideoOut.h"
 #include "Emu/Memory/vm.h"
 #include "Emu/RSX/Core/RSXRendererFactory.h"
 #include "Emu/RSX/GSFrameBase.h"
 #include "Emu/RSX/RSXThread.h"
+#include "Emu/RSX/rsx_methods.h"
 #include "Emu/system_config.h"
 #include "util/asm.hpp"
 
@@ -24,6 +26,13 @@ namespace
 	constexpr usz frames_in_flight = 3;
 	static_assert(static_cast<u8>(mtl::scanout::format::xrgb) == CELL_VIDEO_OUT_BUFFER_COLOR_FORMAT_X8R8G8B8);
 	static_assert(static_cast<u8>(mtl::scanout::format::xbgr) == CELL_VIDEO_OUT_BUFFER_COLOR_FORMAT_X8B8G8R8);
+
+	id<MTLLibrary> compile_library(id<MTLDevice> device, NSString* source, NSError** error)
+	{
+		MTLCompileOptions* options = [MTLCompileOptions new];
+		options.languageVersion = MTLLanguageVersion2_4;
+		return [device newLibraryWithSource:source options:options error:error];
+	}
 
 	id<MTLComputePipelineState> make_scanout_pipeline(id<MTLDevice> device)
 	{
@@ -43,14 +52,35 @@ kernel void fit_scanout(texture2d<float, access::read> image [[texture(0)]],
 }
 )metal";
 		NSError* error = nil;
-		MTLCompileOptions* options = [MTLCompileOptions new];
-		options.languageVersion = MTLLanguageVersion2_4;
-		id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];
+		id<MTLLibrary> library = compile_library(device, source, &error);
 		id<MTLFunction> function = [library newFunctionWithName:@"fit_scanout"];
 		id<MTLComputePipelineState> pipeline = function ? [device newComputePipelineStateWithFunction:function error:&error] : nil;
 		if (!pipeline)
 			rsx_log.warning("Metal: GPU scanout conversion unavailable: %s", error ? error.localizedDescription.UTF8String : "no kernel");
 		return pipeline;
+	}
+
+	struct guest_function
+	{
+		id<MTLLibrary> library = nil;
+		id<MTLFunction> function = nil;
+
+		explicit operator bool() const { return library && function; }
+	};
+
+	u16 simple_textures(const rsx::rsx_state& regs)
+	{
+		u16 mask = 0;
+		for (u32 index = 0; index < regs.fragment_textures.size(); ++index)
+		{
+			const auto& texture = regs.fragment_textures[index];
+			const u32 dimension = (regs.registers[NV4097_SET_TEXTURE_FORMAT + index * 8] >> 4) & 15;
+			if (texture.enabled() && dimension == static_cast<u32>(rsx::texture_dimension::dimension2d) && !texture.cubemap() &&
+				(texture.format() & ~CELL_GCM_TEXTURE_LN) == CELL_GCM_TEXTURE_A8R8G8B8 && texture.remap() == RSX_TEXTURE_REMAP_IDENTITY &&
+				!texture.alpha_kill_enabled() && !texture.gamma() && !texture.argb_signed() && !texture.unsigned_remap() && !texture.bias())
+				mask |= 1u << index;
+		}
+		return mask;
 	}
 
 	struct render_target
@@ -154,12 +184,77 @@ struct MTLGSRender::metal_state
 	std::atomic_bool command_failed{false};
 	mtl::framebuffer bound{};
 	mtl::surface_cache<render_target> surfaces;
+	mtl::shader::function_cache<guest_function> functions;
+	std::optional<mtl::pipeline_key> pending_pipeline;
 	std::map<mtl::pipeline_key, id<MTLRenderPipelineState>> pipelines;
 	id<MTLComputePipelineState> scanout_pipeline = nil;
 	std::unique_ptr<u8[]> snapshot;
 	u32 capacity = 0;
 	std::chrono::steady_clock::time_point next_warning{};
 	std::chrono::steady_clock::time_point next_surface_warning{};
+	std::chrono::steady_clock::time_point next_shader_warning{};
+
+	void warn_shader(const char* stage, const char* reason)
+	{
+		const auto now = std::chrono::steady_clock::now();
+		if (now >= next_shader_warning)
+		{
+			rsx_log.warning("Metal: skipping guest %s: %s", stage, reason);
+			next_shader_warning = now + std::chrono::seconds(5);
+		}
+	}
+
+	void prepare_shaders(const rsx::context& ctx)
+	{
+		using namespace mtl::shader;
+		const auto& regs = *ctx.register_state;
+		if (ctx.fb.layout.target != rsx::surface_target::surface_a || !bound[0].address ||
+			regs.registers[NV4097_SET_SHADE_MODE] != CELL_GCM_SMOOTH || regs.clip_planes_mask() || regs.two_side_light_en() ||
+			regs.point_sprite_enabled() || regs.polygon_stipple_enabled() || regs.registers[NV4097_SET_ALPHA_TEST_ENABLE] ||
+			regs.msaa_alpha_to_coverage_enabled() || regs.framebuffer_srgb_enabled() || regs.surface_is_swizzle_remapped())
+			return warn_shader("shader pair", "unsupported target or shader state");
+
+		const u32 start = regs.transform_program_start();
+		if (start >= regs.transform_program.size() / 4)
+			return warn_shader("VP", "invalid entry point");
+
+		const auto [offset, location] = regs.shader_program_address();
+		const u32 local_size = ctx.rsxthr->local_mem_size;
+		if (location != CELL_GCM_LOCATION_LOCAL || offset % 16 || local_size > mtl::scanout::max_local_bytes || offset >= local_size)
+			return warn_shader("FP", "invalid or non-local address");
+		const u32 bytes = std::min(fragment_bytes, local_size - offset) & ~15u;
+		std::array<u32, fragment_bytes / sizeof(u32)> snapshot;
+		if (!bytes || !vm::try_access(rsx::constants::local_mem_base + offset, snapshot.data(), bytes, false))
+			return warn_shader("FP", "unreadable program");
+
+		const auto compile = [&](stage type, const std::string& source, std::string& failure) -> guest_function
+		{
+			NSError* error = nil;
+			NSString* text = [NSString stringWithUTF8String:source.c_str()];
+			id<MTLLibrary> library = text ? compile_library(device, text, &error) : nil;
+			NSString* name = type == stage::vertex ? @"rsx_vertex" : @"rsx_fragment";
+			id<MTLFunction> function = [library newFunctionWithName:name];
+			if (!function)
+			{
+				const char* reason = error.localizedDescription.UTF8String;
+				failure = reason ? reason : "Metal library or entry point unavailable";
+				return {};
+			}
+			rsx_log.trace("Metal: compiled guest function %s", name.UTF8String);
+			return {library, function};
+		};
+
+		const state vp{stage::vertex, regs.vertex_attrib_output_mask()};
+		const state fp{stage::fragment, 0, regs.shader_control() & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS |
+			CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL), simple_textures(regs), regs.texcoord_control_mask()};
+		const auto& vertex = functions.get({vp, std::span(regs.transform_program).subspan(start * 4)}, compile);
+		const auto& fragment = functions.get({fp, std::span(snapshot).first(bytes / sizeof(u32))}, compile);
+		if (!vertex.resource) return warn_shader("VP", vertex.error.c_str());
+		if (!fragment.resource) return warn_shader("FP", fragment.error.c_str());
+		pending_pipeline = mtl::prepare_pipeline(vertex, fragment, bound);
+		if (!pending_pipeline) return warn_shader("shader pair", "unmatched stage inputs");
+		rsx_log.trace("Metal: prepared guest shader pair VP=0x%llx FP=0x%llx (no draw)", pending_pipeline->vertex_shader, pending_pipeline->fragment_shader);
+	}
 
 	struct submission
 	{
@@ -482,6 +577,7 @@ void MTLGSRender::on_unbind_context(rsx::context*)
 	{
 		m_metal->bound = {};
 		m_metal->surfaces = {};
+		m_metal->pending_pipeline.reset();
 	}
 }
 
@@ -496,6 +592,7 @@ bool MTLGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 		return false;
 
 	const auto keys = mtl::attachments(layout);
+	m_metal->pending_pipeline.reset();
 	m_metal->bound = {};
 	for (usz index = 0; index < keys.size(); ++index)
 	{
@@ -526,6 +623,19 @@ bool MTLGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 		info.calculate_memory_range(1, 1);
 	}
 	return is_framebuffer_bound();
+}
+
+void MTLGSRender::begin_draw()
+{
+	if (!m_metal)
+		return;
+	m_metal->pending_pipeline.reset();
+	if (!m_ctx || !m_ctx->rsxthr || !m_ctx->register_state || !m_ctx->graphics_state.test(rsx::rtt_config_valid))
+		return;
+	@autoreleasepool
+	{
+		m_metal->prepare_shaders(*m_ctx);
+	}
 }
 
 void MTLGSRender::on_invalidate_memory_range(rsx::context*, const utils::address_range32& range, rsx::invalidation_cause)
