@@ -236,6 +236,12 @@ namespace
 		{"Input/Output@@Camera type", "PS Eye"},
 		// Shader interpreter off, Android's default: in cold boots on the Mac it was equal or better every time.
 		{"Video@@Shader Mode", "Async Recompiler (multi-threaded)"},
+		// Presentation capped at the panel instead of rendering menus and light scenes unbounded:
+		// Adaptive vsync with an explicit 60 limit, so a missed frame does not halve the rate.
+		{"Video@@VSync Mode", "Adaptive"},
+		{"Video@@Frame limit", "60"},
+		// Half the GETLLAR spin: the SPU polls in the OS sooner, trading a little wake latency for power.
+		{"Core@@SPU GETLLAR Busy Waiting Percentage", "50"},
 	};
 
 	// The kill sites never call this, so Stop on a frozen or fatal game still runs; atomics only, for the main thread.

@@ -361,6 +361,9 @@ struct DiagnosticsStore {
         ("Input/Output@@Camera", "Qt"),
         ("Input/Output@@Camera type", "PS Eye"),
         ("Video@@Shader Mode", "Async Recompiler (multi-threaded)"),
+        ("Video@@VSync Mode", "Adaptive"),
+        ("Video@@Frame limit", "60"),
+        ("Core@@SPU GETLLAR Busy Waiting Percentage", "50"),
     ]
 
     // shortcut: a seed the player set back to RPCS3's default is absent from the export, so the summary cannot show it.

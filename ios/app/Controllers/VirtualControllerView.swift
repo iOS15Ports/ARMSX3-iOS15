@@ -57,7 +57,7 @@ struct VirtualControllerView: View {
     // A touch and the smoke hook both land here.
     static func setButton(_ button: Rpcs3PadButton, pressed: Bool) {
         PadSnapshot.shared.set(button, pressed: pressed)
-        PadSnapshot.shared.send(source: .touch)
+        PadSnapshot.shared.send()
     }
 
     // A tap: down, 150 ms, up. The stick click and the smoke scene's scripted press use it.
@@ -516,10 +516,6 @@ private struct PadPieceView<Content: View>: View {
     func touch(began: [(ObjectIdentifier, CGPoint)] = [], moved: [(ObjectIdentifier, CGPoint)] = [],
                lifted: [ObjectIdentifier] = []) {
         let before = tracker.held
-        if !began.isEmpty {
-            SessionRecord.shared.countTouchHit(began.filter { claims($0.1) }.count,
-                                               frames: frames.count)
-        }
         for (finger, point) in began {
             tracker.down(finger, at: point)
             motionTracker.down(finger, at: point)
@@ -594,7 +590,7 @@ private struct PadPieceView<Content: View>: View {
         if !muted, !change.isEmpty {
             for button in change.released { PadSnapshot.shared.set(button, pressed: false) }
             for button in change.pressed { PadSnapshot.shared.set(button, pressed: true) }
-            PadSnapshot.shared.send(source: .touch)
+            PadSnapshot.shared.send()
         }
         held = tracker.held
         if !change.pressed.isEmpty {
@@ -620,11 +616,11 @@ private struct PadPieceView<Content: View>: View {
     // The press was held back until the finger lifted, so the game gets it now, briefly.
     private func tapPS() {
         PadSnapshot.shared.set(.PS, pressed: true)
-        PadSnapshot.shared.send(source: .touch)
+        PadSnapshot.shared.send()
         Task {
             try? await sleepCompat(for: .milliseconds(60))
             PadSnapshot.shared.set(.PS, pressed: false)
-            PadSnapshot.shared.send(source: .touch)
+            PadSnapshot.shared.send()
         }
     }
 }
@@ -743,6 +739,15 @@ final class PadTouchView: UIView {
     // but never reordering the window itself, so alerts and sheets stay
     // above the game. Deferred: these run during SwiftUI layout.
     func assertFront() {
+        // Already frontmost at every level: no deferred work. layoutSubviews
+        // fires through menu scrolling, and queueing a no-op each time is churn.
+        var probe: UIView = self
+        var frontmost = superview != nil
+        while let parent = probe.superview, !(parent is UIWindow) {
+            if parent.subviews.last !== probe { frontmost = false; break }
+            probe = parent
+        }
+        if frontmost { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             var view: UIView = self
@@ -750,11 +755,6 @@ final class PadTouchView: UIView {
                 if parent.subviews.last !== view { parent.bringSubviewToFront(view) }
                 view = parent
             }
-            SessionRecord.shared.noteTouchSurface(
-                frame: frame, interaction: isUserInteractionEnabled,
-                front: superview?.subviews.last === self,
-                index: superview?.subviews.firstIndex(of: self) ?? -1,
-                siblings: superview?.subviews.count ?? 0)
         }
     }
 
@@ -774,8 +774,6 @@ final class PadTouchView: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        let firstPoint = touches.first.map { $0.location(in: self) }
-        MainActor.assumeIsolated { SessionRecord.shared.countTouchBegan(touches.count, at: firstPoint) }
         GamepadPoller.shared.padTouched()
         PadTouches.shared.prepare()
         PadTouches.shared.touch(began: touches.map { (ObjectIdentifier($0), $0.location(in: self)) })
@@ -1021,7 +1019,7 @@ private struct PadStick: View {
         let unchanged = left ? (pad.lx == x && pad.ly == y) : (pad.rx == x && pad.ry == y)
         guard !unchanged else { return }
         pad.setStick(left: left, x: x, y: y)
-        pad.send(source: .touch)
+        pad.send()
     }
 }
 
