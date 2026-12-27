@@ -1,17 +1,17 @@
 # ARMSX3: native Metal bring-up (iOS 15.5)
 
-**Expected result: pixels already written to a guest display buffer.** A valid
-but unwritten buffer can be black or stale. A missing, unsupported or unreadable
-buffer produces the dark blue fallback clear, not the previous upload. This is
-scanout only: `can_draw()` is false and `emit_geometry()` does nothing. There
-are no guest draws, GPU surface cache, shaders, overlays or screenshot readback.
-This path does not use Vulkan or MoltenVK.
+**Expected result: guest clears and display-buffer scanout, not game graphics.**
+Metal can show a cached color target cleared by RSX or an image already in
+guest local memory. Without draws or GPU-to-guest writeback, valid buffers can
+still be black, stale or incomplete. `can_draw()` stays false, `emit_geometry()`
+is empty and the backend advertises no optional capabilities. There are no
+guest shaders, overlays, screenshot readback or calls into Vulkan/MoltenVK.
 
-## Stage 2 status
+## Stage 3 status
 
 Wired in source; an Apple build and device validation are still required.
 Vulkan remains the iOS default. Choose **Settings → Renderer → Renderer →
-Metal (experimental, scanout only)** and start a new session. The global and
+Metal (experimental, clears and scanout)** and start a new session. The global and
 per-game settings files store `Video` → `Renderer: Metal`, not the display
 label. The product override no longer pins Vulkan on Metal builds, and the
 title database cannot select a renderer. On iOS, old Null or OpenGL settings
@@ -33,8 +33,59 @@ fall back to Vulkan. Switch back to Vulkan for gameplay.
 - The renderer uses the base zero-initialized capabilities and empty context
   resources. `RSXDisplayEngine` calls `present_frame()` independently of draw
   eligibility. Skipped, inactive, detached, replaced or zero-size frames do
-  not submit. The iOS `flip()` callback handles accounting and the lifecycle
+  not present. The iOS `flip()` callback handles accounting and the lifecycle
   hold, not another swap. Shutdown drains up to three outstanding submissions.
+
+## Guest surfaces and clears
+
+`core_renderer::clear` decodes RSX state and binds the framebuffer independently
+of the draw gate. `on_framebuffer_bound` uses the resolved addresses, actual
+pitches, target slots and clip dimensions in `rsx::framebuffer_layout`. It
+records `gcm_framebuffer_info` for supported attachments. Only linear, single-
+sample local surfaces are eligible. Skip overlapping active attachments, main
+memory, swizzles, MSAA, float depth and unlisted formats. Addresses and pitches
+must be texel-aligned and the last visible byte must fit in local memory.
+
+| RSX surface | Private Metal texture | Clear interpretation |
+| --- | --- | --- |
+| A8R8G8B8, X8R8G8B8 (Z/O) | BGRA8Unorm | Normalized RGBA; X fixed to 0/1 |
+| A8B8G8R8, X8B8G8R8 (Z/O) | RGBA8Unorm | Core already swapped R/B values and mask; X fixed to 0/1 |
+| Z16 unsigned | Depth32Float | Core-normalized depth, no stencil |
+| Z24S8 unsigned | Depth32Float_Stencil8 | Core-normalized depth and 8-bit stencil |
+
+- `MTLSurface.h` keys by guest address, exact RSX format, width, height and
+  pitch. A bind drops incompatible overlaps even if `ignore_change` is set.
+  Unrelated buffers survive rotation between display addresses. Textures are
+  allocated on the first supported clear. The least-recently-used cache holds
+  at most 32 entries and 64 MiB, charging the larger of nominal and allocated
+  bytes. A clear also limits its destination set to 64 MiB. Temporary scissor
+  textures, uploads and resources retained by in-flight commands are additional.
+- Full clears use a render pass with clear/store actions, no draw. Preserve a
+  defined, unselected depth/stencil aspect with load/store. Track which
+  channels are defined and which have a uniform value. Masked color clears
+  can reuse uniform unselected channels; a first full RGB clear leaves A
+  undefined if not selected. A partial stencil write mask requires known
+  uniform stencil bits. Undefined alpha is never used as display opacity.
+- RSX applies the viewport to draws, **not** clears. Intersect the decoded
+  scissor with the surface. A load action cannot be restricted by setting an
+  encoder scissor, so clear a region-sized texture and blit just that rectangle
+  into an initialized target. The copy moves both aspects of packed depth/stencil.
+  If preserving masked channels, stencil bits or pixels outside the rectangle
+  needs unavailable contents, discard the affected entry rather than widening
+  the clear. Empty regions and disabled masks do nothing.
+- Context switches drop the bindings and cache. Memory notifications are
+  coalesced atomically and applied on the RSX thread; DMA write barriers and
+  blit destinations also invalidate overlaps. Swizzled blits drop the cache.
+  `scaled_image_from_memory` returns false for the core CPU fallback. No
+  guest blit acceleration, texture sampling from guest shaders, VM page
+  protection, GPU readback or guest writeback is implemented. CPU blits and
+  captures cannot read Metal-only clears. Direct CPU writes can bypass the
+  hooks: three guest pixel samples (first, middle, last) detect some changes
+  before color reuse, **not** arbitrary or concurrent writes.
+- The empty render-pipeline map keys vertex and fragment IDs, attachment
+  formats, blend and depth/stencil state. Add vertex layout, sample count and
+  shader variants before using it for draws. The scanout compute pipeline is
+  independent and never runs a guest program.
 
 ## Scanout contract
 
@@ -47,7 +98,7 @@ fall back to Vulkan. Switch back to Vulkan for gameplay.
   pitch. Zero pitch means tightly packed at the registered width, before
   clipping to `avconf::video_frame_size()` (first eye only). Zero dimensions
   are rejected, including holes below the registered count. Conservative limits:
-  4096 per dimension, 16 KiB guest pitch and a 32 MiB snapshot. Compute the span
+  4096 per dimension, 16 KiB guest pitch and a 32 MiB **CPU** snapshot. Compute the span
   through the last **visible** byte in 64 bits, without requiring final padding.
 - Check the span against `local_mem_size` before passing its nonzero length
   to `rsx::get_address`. `vm::try_access(..., false)` checks readability
@@ -59,16 +110,22 @@ fall back to Vulkan. Switch back to Vulkan for gameplay.
   (X8B8G8R8) become `B G R FF` for BGRA8Unorm. X is not transparency. Float
   and unknown formats fall back to clear. Warnings are limited to one per five
   seconds per presenter.
-- Use `avconf::aspect_convert_region` on the acquired drawable size. The CPU
-  combines channel reordering and nearest-neighbor scaling at pixel centers
-  into a shared, buffer-backed Metal texture with device-aligned row pitch.
-  This avoids a second conversion pass or a shader. Metal clears the drawable
-  to opaque black for letterboxing, then blits the fitted texture 1:1. Only the
-  Metal boot sets `framebufferOnly = NO` so the drawable can receive a blit.
-- Each of three upload slots has its own permit. Reuse or resize only after
-  that slot's completion, never just because another slot became free. Early
-  exits return the permit locally; a committed command returns it in its
-  completion block. Only the CPU snapshot is shared between flips.
+- Fit with `avconf::aspect_convert_region`. Look for a cached color target at
+  the exact local address, visible dimensions, pitch and compatible AV order.
+  Unscaled BGRA with known opaque alpha blits directly. Otherwise the MSL 2.4
+  `fit_scanout` kernel reads logical RGB at nearest pixel centers and writes
+  opaque BGRA to the slot texture. This handles scaling and RGBA conversion
+  without a full guest snapshot or a geometry pass.
+- On a miss, changed guest samples or unavailable conversion, use the stage 2
+  CPU snapshot, byte reordering and scaling into the same device-aligned shared
+  buffer texture. Invalid metadata or a failed upload selects dark blue, never
+  the previous upload. Clear valid frames to black for letterboxing and blit
+  the selected texture 1:1. Only Metal sets `framebufferOnly = NO`.
+- Guest clears and flips share one queue and three per-slot permits. Each
+  submission waits for its own slot before reuse or resize. Early exits
+  release locally; only completion releases a committed slot. Command errors
+  flag cache invalidation on the next submission. Only the CPU snapshot is
+  shared synchronously between flips.
 
 ## Build on Apple
 
@@ -82,17 +139,18 @@ bash ios/scripts/collect-ios-archives.sh ios-llvm
 
 Regenerate the app project and build with the same iOS 15.5 target. Apple
 builds use Objective-C++23 for the core, with ARC on the presenter and iOS
-frame bridge. The app already links Metal, QuartzCore and Foundation. No
-shader library is required. Keep future shaders compatible with MSL 2.4.
+frame bridge. The app already links Metal, QuartzCore and Foundation. The
+presenter compiles its MSL 2.4 conversion kernel at initialization. No bundled
+shader library or newer deployment target is required.
 
 ## Device validation and remaining work
 
 Run `python3 ios/tests/test_metal_renderer.py` on a C++20 host. This exercises
-selection, layout validation, clipping, padded rows, channel order and scaling,
-not the Apple SDK, VM or GPU.
+selection, layout, clipping, byte order, scaling, surface keys, guest tags,
+eviction, clear masks and pipeline keys, not the Apple SDK, VM or GPU.
 
 Enable Metal API Validation on device. Select Metal, restart, and verify
-`Guest scanout presenter ready`. Use a guest CPU-written pattern with distinct
+`Guest clears and scanout ready (no draws)`. Use a guest CPU-written pattern with distinct
 corner colors, zero X bytes and non-black padding. Flip alternating buffers in
 both AV orders. Verify orientation, colors, opaque output and centered black
 bars. Capture a valid frame: one clear/store pass, zero draws, one blit and one
@@ -102,11 +160,14 @@ background/resume and shutdown with all slots busy. Check global and per-game
 selection and reboot back to Vulkan. Replacing the view mid-session still
 requires a new boot; only resizing the existing layer is supported.
 
-Profile VM copy time, CPU scaling and memory pressure at high drawable sizes.
-Validate linear texture alignment and blits on the oldest supported devices.
-There is no stereo composition, gamma/range correction, interlace handling or
-GPU-rendered surface synchronization. The latter is required before any
-future host render-target cache can be used as a scanout source.
+Then clear a linear A8R8G8B8 target and Z24S8, change one channel, clear a
+scissored rectangle, and flip the same registered target. Inspect preserved
+pixels and separate depth/stencil clears in GPU capture. Expect no draws, a
+direct blit for opaque 1:1 BGRA, and compute plus blit for a scaled, translucent
+or A8B8G8R8 target. Change pitch, resize, issue a DMA overwrite and flip a
+different CPU-written buffer to check fallback. Stress eviction and profile
+memory usage, alignment, GPU conversion and CPU scaling on older devices.
+Stereo composition, gamma/range correction and interlace handling remain open.
 
 Rough effort for one engineer familiar with RSX and Metal, not game compatibility estimates:
 

@@ -34257,13 +34257,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Metal (experimental, scanout only)"
+            "value" : "Metal (experimental, clears and scanout)"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Metal（实验性，仅显示帧缓冲区内容）"
+            "value" : "Metal（实验性，仅清除和显示帧缓冲区）"
           }
         }
       }

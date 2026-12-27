@@ -23,6 +23,8 @@ namespace mtl::scanout
 		std::uint32_t width, height, pitch;
 		format color;
 		std::uint32_t bytes;
+
+		constexpr bool can_snapshot() const { return bytes && bytes <= max_snapshot_bytes; }
 	};
 
 	template <typename DisplayBuffer>
@@ -42,7 +44,7 @@ namespace mtl::scanout
 		const auto columns = std::min(width, frame_width);
 		const auto rows = std::min(height, frame_height);
 		const auto bytes = std::uint64_t{rows - 1} * pitch + columns * 4;
-		if (bytes > local_size - offset || bytes > max_snapshot_bytes)
+		if (bytes > local_size - offset)
 			return {};
 
 		return {columns, rows, pitch, color, static_cast<std::uint32_t>(bytes)};

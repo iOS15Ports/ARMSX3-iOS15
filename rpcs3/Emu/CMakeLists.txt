@@ -660,6 +660,7 @@ if(APPLE)
         RSX/MTL/MTLGSRender.h
         RSX/MTL/MTLGSRender.mm
         RSX/MTL/MTLScanout.h
+        RSX/MTL/MTLSurface.h
     )
     target_compile_definitions(rpcs3_emu PUBLIC HAVE_METAL=1)
     set_target_properties(rpcs3_emu PROPERTIES
