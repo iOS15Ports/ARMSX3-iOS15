@@ -30,6 +30,12 @@ import GameController
     private var padCrossPresses = 0
     // Rising-edge count per pad bit (Rpcs3PadButton raw value), so a dead button is visible per key.
     private var padPresses: [Int] = Array(repeating: 0, count: 17)
+    // Three-stage touch diagnostics: surface reached, button claimed, mask sent (pad_touch_ok).
+    private var padTouchesBegan = 0
+    private var padTouchesHit = 0
+    private var padFramesCount = 0
+    private var padLastTouchX = -1.0
+    private var padLastTouchY = -1.0
     private var stopStatus: Int?
 
     private init() {}
@@ -53,6 +59,18 @@ import GameController
         }
     }
 
+    func countTouchBegan(_ count: Int, at point: CGPoint?) {
+        guard active else { return }
+        padTouchesBegan += count
+        if let point { padLastTouchX = Double(point.x); padLastTouchY = Double(point.y) }
+    }
+
+    func countTouchHit(_ count: Int, frames: Int) {
+        guard active else { return }
+        padTouchesHit += count
+        padFramesCount = frames
+    }
+
     // Counters reset, and the previous session's record is rotated aside.
     func start(game: Rpcs3GameEntry, bootStatus: Int) async {
         active = true
@@ -72,6 +90,11 @@ import GameController
         padLastNonzeroMask = 0
         padCrossPresses = 0
         padPresses = Array(repeating: 0, count: 17)
+        padTouchesBegan = 0
+        padTouchesHit = 0
+        padFramesCount = 0
+        padLastTouchX = -1
+        padLastTouchY = -1
         stopStatus = nil
         await sampleFrames()
         write(rotate: true)
@@ -138,6 +161,11 @@ import GameController
             "pad_last_nonzero_mask": padLastNonzeroMask,
             "pad_cross_presses": padCrossPresses,
             "pad_presses_by_bit": padPresses,
+            "pad_touches_began": padTouchesBegan,
+            "pad_touches_hit": padTouchesHit,
+            "pad_frames_count": padFramesCount,
+            "pad_last_touch_x": padLastTouchX,
+            "pad_last_touch_y": padLastTouchY,
             "controller_connected": !GCController.controllers().isEmpty,
             "audio_session_active": Rpcs3Bridge.audioSessionActive(),
             "stop_status": stopStatus.map { $0 as Any } ?? NSNull(),

@@ -189,7 +189,11 @@ struct VirtualControllerView: View {
         .compatOnGeometryChange(for: CGSize.self) { $0.size } action: { padSize = $0 }
         .onBookFoldChange { bookFold = $0 }
         .coordinateSpace(name: Self.space)
-        .background { PadTouchSurface() }
+        // On top, not in the background: SwiftUI's own hosting layers sit over a
+        // background representable and swallow button touches before they reach
+        // it (sticks survived only because their DragGesture is in the foreground).
+        // PadTouchView.hitTest passes stick areas through to the stick gestures.
+        .overlay { PadTouchSurface() }
         .onPreferenceChange(PadArtFrames.self) { frames in
             MainActor.assumeIsolated { PadTouches.shared.layout(frames, clusters: Self.clusters(layout)) }
         }
@@ -507,6 +511,10 @@ private struct PadPieceView<Content: View>: View {
     func touch(began: [(ObjectIdentifier, CGPoint)] = [], moved: [(ObjectIdentifier, CGPoint)] = [],
                lifted: [ObjectIdentifier] = []) {
         let before = tracker.held
+        if !began.isEmpty {
+            SessionRecord.shared.countTouchHit(began.filter { claims($0.1) }.count,
+                                               frames: frames.count)
+        }
         for (finger, point) in began {
             tracker.down(finger, at: point)
             motionTracker.down(finger, at: point)
@@ -704,7 +712,16 @@ final class PadTouchView: UIView {
         isMultipleTouchEnabled = true
     }
 
+    // Claim every touch except on a stick, whose DragGesture lives underneath.
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard isUserInteractionEnabled, bounds.contains(point) else { return nil }
+        if PadTouches.shared.sticks.values.contains(where: { $0.contains(point) }) { return nil }
+        return self
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let firstPoint = touches.first.map { $0.location(in: self) }
+        MainActor.assumeIsolated { SessionRecord.shared.countTouchBegan(touches.count, at: firstPoint) }
         GamepadPoller.shared.padTouched()
         PadTouches.shared.prepare()
         PadTouches.shared.touch(began: touches.map { (ObjectIdentifier($0), $0.location(in: self)) })
