@@ -153,9 +153,19 @@ namespace rsx
 				// Skip loading font files directly
 				result.font_names.clear();
 
-				// Attempt to load a font from dev_flash before any other source
-				result.font_names.emplace_back("SCE-PS3-SR-R-JPN.TTF");
+				// Attempt to load a font from dev_flash before any other source.
+				// Original PS3 Chinese font first: a whole codepage is packed from
+				// the first font containing its trigger glyph, so putting the
+				// Japanese font first left Simplified-only glyphs blank in the
+				// localised overlays. Japanese original second, for kana and
+				// glyphs the Chinese font does not carry.
 				result.font_names.emplace_back("SCE-PS3-DH-R-CGB.TTF");
+				result.font_names.emplace_back("SCE-PS3-SR-R-JPN.TTF");
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+				// iOS fallback only, when neither firmware font has the glyph
+				// (or no firmware fonts are installed at all).
+				result.font_names.emplace_back("/System/Library/Fonts/LanguageSupport/PingFang.ttc");
+#endif
 
 				// Known system font as last fallback
 				result.font_names.emplace_back("Yu Gothic.ttf");
