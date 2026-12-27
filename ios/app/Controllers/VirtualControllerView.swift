@@ -189,11 +189,12 @@ struct VirtualControllerView: View {
         .compatOnGeometryChange(for: CGSize.self) { $0.size } action: { padSize = $0 }
         .onBookFoldChange { bookFold = $0 }
         .coordinateSpace(name: Self.space)
-        // On top, not in the background: SwiftUI's own hosting layers sit over a
-        // background representable and swallow button touches before they reach
-        // it (sticks survived only because their DragGesture is in the foreground).
-        // PadTouchView.hitTest passes stick areas through to the stick gestures.
-        .overlay { PadTouchSurface() }
+        // Background so the representable is sized to the pad exactly (an overlay
+        // representable can be sized to its intrinsic size, i.e. zero, on iOS 15);
+        // PadTouchSurface brings its UIKit view to the front of the hosting
+        // container so button touches reach it. hitTest passes stick areas
+        // through to the stick DragGestures underneath.
+        .background { PadTouchSurface() }
         .onPreferenceChange(PadArtFrames.self) { frames in
             MainActor.assumeIsolated { PadTouches.shared.layout(frames, clusters: Self.clusters(layout)) }
         }
@@ -697,6 +698,19 @@ private struct PadTouchSurface: UIViewRepresentable {
     // The editor's own gestures take the touches unless it is in try mode.
     func updateUIView(_ view: PadTouchView, context: Context) {
         view.isUserInteractionEnabled = context.environment.padEditor?.trying ?? true
+        // SwiftUI hosting subviews sit over a background representable and
+        // swallow button touches; keep the touch view frontmost in its
+        // container. Deferred: updateUIView runs during SwiftUI layout.
+        DispatchQueue.main.async { [weak view] in
+            guard let view, let container = view.superview else { return }
+            container.bringSubviewToFront(view)
+            SessionRecord.shared.noteTouchSurface(frame: view.frame, interaction: view.isUserInteractionEnabled)
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: PadTouchView, context: Context) -> CGSize? {
+        // Fill the pad exactly; never collapse to intrinsic (zero) size.
+        CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
     }
 }
 

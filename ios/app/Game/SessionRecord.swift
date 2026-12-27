@@ -36,6 +36,9 @@ import GameController
     private var padFramesCount = 0
     private var padLastTouchX = -1.0
     private var padLastTouchY = -1.0
+    private var padSurfaceW = -1.0
+    private var padSurfaceH = -1.0
+    private var padSurfaceInteraction = false
     private var stopStatus: Int?
 
     private init() {}
@@ -63,6 +66,12 @@ import GameController
         guard active else { return }
         padTouchesBegan += count
         if let point { padLastTouchX = Double(point.x); padLastTouchY = Double(point.y) }
+    }
+
+    func noteTouchSurface(frame: CGRect, interaction: Bool) {
+        padSurfaceW = Double(frame.width)
+        padSurfaceH = Double(frame.height)
+        padSurfaceInteraction = interaction
     }
 
     func countTouchHit(_ count: Int, frames: Int) {
@@ -166,6 +175,11 @@ import GameController
             "pad_frames_count": padFramesCount,
             "pad_last_touch_x": padLastTouchX,
             "pad_last_touch_y": padLastTouchY,
+            "pad_diag_v": 2,
+            "app_version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
+            "pad_surface_w": padSurfaceW,
+            "pad_surface_h": padSurfaceH,
+            "pad_surface_interaction": padSurfaceInteraction,
             "controller_connected": !GCController.controllers().isEmpty,
             "audio_session_active": Rpcs3Bridge.audioSessionActive(),
             "stop_status": stopStatus.map { $0 as Any } ?? NSNull(),
