@@ -287,6 +287,7 @@ private struct DpadBacking<S: Shape>: View {
         shape.fill(.black.opacity(0.45))
             .overlay(shape.stroke(.white.opacity(0.7), lineWidth: 1.5))
             .opacity(SettingsStore.shared.padOpacity * pieceOpacity)
+            .allowsHitTesting(false)
     }
 }
 
@@ -418,6 +419,7 @@ private struct PadPieceView<Content: View>: View {
                 GeometryReader { geometry in
                     Color.clear.preference(key: PadPieceFrames.self,
                                            value: [piece: geometry.frame(in: .named(VirtualControllerView.space))])
+                        .allowsHitTesting(false)
                 }
             }
             .overlay {
@@ -626,13 +628,14 @@ private struct PadMotionFrames: PreferenceKey {
 
 // A motion piece: Select's pill with the motion's name, the same in every skin.
 private struct PadMotionButton: View {
+    @ObservedObject private var touches = PadTouches.shared
     let gesture: MotionGesture
     let size: CGSize
     @Environment(\.padPieceOpacity) private var pieceOpacity
     @Environment(\.padTouchScale) private var touchScale
 
     var body: some View {
-        let pressed = PadTouches.shared.heldMotions.contains(gesture)
+        let pressed = touches.heldMotions.contains(gesture)
         Capsule().fill(.black.opacity(0.45))
             .overlay(Capsule().stroke(.white.opacity(0.7), lineWidth: 1.5))
             .overlay(Text(gesture.rawValue)
@@ -729,13 +732,14 @@ final class PadTouchView: UIView {
 
 // It takes no touch of its own: PadTouchSurface does.
 private struct PadButton: View {
+    @ObservedObject private var touches = PadTouches.shared
     let control: PadControl
     let size: CGSize
     @Environment(\.padPieceOpacity) private var pieceOpacity
     @Environment(\.padTouchScale) private var touchScale
 
     var body: some View {
-        let pressed = PadTouches.shared.held.contains(control.button)
+        let pressed = touches.held.contains(control.button)
         PadFace(control: control, size: size)
             .frame(width: size.width, height: size.height)
             .background {

@@ -104,6 +104,13 @@ struct PadLayoutEditorView: View {
             .padding(.top, top)
             .frame(width: area.size.width, height: area.size.height)
             .background { shading(area: area, even: even, top: top).ignoresSafeArea() }
+            // Seed the editor's area at once: barRoom/dropRoom read it, and
+            // waiting for the pad's geometry preference left the bar
+            // collapsed until a rotation forced a re-measure.
+            .onAppear { if editor.area != area.size { editor.area = area.size } }
+            .compatOnChange(of: area.size) { _, size in
+                if editor.area != size { editor.area = size }
+            }
         }
         .background { if !overGame { OverlayTheme.scrimBase.ignoresSafeArea() } }
         .preferredColorScheme(.dark)
@@ -195,6 +202,7 @@ struct PadLayoutEditorView: View {
 
     // The gap between the pieces along the top edge, such as the shoulders in landscape, so the bar sits clear of them.
     private var barRoom: CGFloat {
+        guard editor.area.width > 0 else { return 720 }
         let band = editor.current.movable.filter { !editor.current[$0].hidden }.compactMap { editor.frames[$0] }
             .filter { $0.minY < 72 }
         let middle = editor.area.width / 2
@@ -211,7 +219,8 @@ struct PadLayoutEditorView: View {
 
     // What is left under the bar, so a long card scrolls instead of running off a phone held sideways.
     private var dropRoom: CGFloat {
-        max(160, editor.area.height - barFrame.maxY - 20)
+        guard editor.area.height > 0 else { return 480 }
+        return max(160, editor.area.height - barFrame.maxY - 20)
     }
 
     // Default never changes, so once it is edited the title names where the edits will go.
