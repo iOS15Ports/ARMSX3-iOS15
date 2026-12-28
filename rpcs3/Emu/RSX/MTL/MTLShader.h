@@ -31,6 +31,7 @@ namespace mtl::shader
 		static constexpr u32 constant_buffer = 0;
 		static constexpr u32 vertex_buffer = 1;
 		static constexpr u32 viewport_buffer = 2;
+		static constexpr u32 fragment_remap_buffer = 1;
 		std::vector<u32> constant_offsets;
 		u16 vertex_inputs = 0;
 		u16 varyings = 0;

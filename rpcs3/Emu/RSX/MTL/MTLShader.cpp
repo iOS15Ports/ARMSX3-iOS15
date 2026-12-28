@@ -10,7 +10,8 @@ namespace mtl::shader
 {
 	static constexpr bool samples_texture(u32 opcode)
 	{
-		return opcode == RSX_FP_OPCODE_TEX || opcode == RSX_FP_OPCODE_TXP || opcode == RSX_FP_OPCODE_TXL || opcode == RSX_FP_OPCODE_TXB;
+		return opcode == RSX_FP_OPCODE_TEX || opcode == RSX_FP_OPCODE_TXP || opcode == RSX_FP_OPCODE_TXD ||
+			opcode == RSX_FP_OPCODE_TXL || opcode == RSX_FP_OPCODE_TXB;
 	}
 
 	bool pack_constants(stage type, std::span<const u32> offsets, std::span<const std::byte> source, std::span<u32> output)
@@ -106,6 +107,7 @@ namespace mtl::shader
 			{RSX_VEC_OPCODE_FLR, RSX_FP_OPCODE_FLR, 1},
 			{0xff, RSX_FP_OPCODE_TEX, 1},
 			{0xff, RSX_FP_OPCODE_TXP, 1},
+			{0xff, RSX_FP_OPCODE_TXD, 3},
 			{0xff, RSX_FP_OPCODE_TXL, 2},
 			{0xff, RSX_FP_OPCODE_TXB, 2},
 		};
@@ -129,14 +131,17 @@ namespace mtl::shader
 			case RSX_FP_OPCODE_FLR: return "floor(" + src[0] + ")";
 			case RSX_FP_OPCODE_TEX:
 			case RSX_FP_OPCODE_TXP:
+			case RSX_FP_OPCODE_TXD:
 			case RSX_FP_OPCODE_TXL:
 			case RSX_FP_OPCODE_TXB:
 			{
 				std::string coords = "(" + src[0] + ").xy";
 				if (opcode == RSX_FP_OPCODE_TXP) coords += " / (" + src[0] + ").w";
+				if (opcode == RSX_FP_OPCODE_TXD) coords += ", gradient2d((" + src[1] + ").xy, (" + src[2] + ").xy)";
 				if (opcode == RSX_FP_OPCODE_TXL) coords += ", level((" + src[1] + ").x)";
 				if (opcode == RSX_FP_OPCODE_TXB) coords += ", bias((" + src[1] + ").x)";
-				return "tex" + to_string(unit) + ".sample(samp" + to_string(unit) + ", " + coords + ")";
+				const auto slot = to_string(unit);
+				return "rsx_remap(tex" + slot + ".sample(samp" + slot + ", " + coords + "), remaps[" + slot + "])";
 			}
 			default: return {};
 			}
@@ -146,7 +151,8 @@ namespace mtl::shader
 		{
 			if (opcode == RSX_FP_OPCODE_DP3) mask = 7;
 			if (opcode == RSX_FP_OPCODE_DP4) mask = 15;
-			if (samples_texture(opcode)) mask = operand ? 1 : opcode == RSX_FP_OPCODE_TXP ? 11 : 3;
+			if (samples_texture(opcode)) mask = opcode == RSX_FP_OPCODE_TXP ? 11 : 3;
+			if (operand && (opcode == RSX_FP_OPCODE_TXL || opcode == RSX_FP_OPCODE_TXB)) mask = 1;
 			u32 result = 0;
 			for (u32 lane = 0; lane < 4; ++lane)
 				if (mask & (1u << lane)) result |= 1u << swizzle[lane];
@@ -371,6 +377,18 @@ namespace mtl::shader
 				{
 					if (!parameters.empty()) parameters += ", ";
 					parameters += "constant float4* constants [[buffer(" + to_string(bindings::constant_buffer) + ")]]";
+				}
+				if (layout.texture_samplers)
+				{
+					code += R"msl(inline float4 rsx_remap(float4 texel, uchar4 channels)
+{
+    if (all(channels == uchar4(0, 1, 2, 3))) return texel;
+    const float lanes[6] = {texel.r, texel.g, texel.b, texel.a, 0.0f, 1.0f};
+    return float4(lanes[channels.x], lanes[channels.y], lanes[channels.z], lanes[channels.w]);
+}
+)msl";
+					if (!parameters.empty()) parameters += ", ";
+					parameters += "constant uchar4* remaps [[buffer(" + to_string(bindings::fragment_remap_buffer) + ")]]";
 				}
 				for (u32 index = 0; index < 16; ++index)
 				{

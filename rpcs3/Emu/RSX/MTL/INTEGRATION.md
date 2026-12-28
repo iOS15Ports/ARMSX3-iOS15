@@ -7,7 +7,7 @@ draws are skipped, not handed to Vulkan. Unsupported shaders, textures and
 memory accesses can still leave frames blank, stale or incomplete. There are no
 overlays, screenshot readback or calls into Vulkan/MoltenVK.
 
-## Stage 7 status
+## Stage 8 status
 
 Wired in source; an Apple build and device validation are still required.
 Vulkan remains the iOS default. Choose **Settings → Renderer → Renderer →
@@ -162,7 +162,7 @@ neither instruction variants nor game compatibility.
 | --- | --- | --- |
 | VP vector | NOP, MOV, MUL, ADD, MAD, DP3, DP4, MIN, MAX, FRC, FLR | 11/24 (45.83%) |
 | VP scalar | NOP only | 1/21 (4.76%) |
-| FP | NOP, MOV, MUL, ADD, MAD, DP3, DP4, MIN, MAX, FRC, FLR, TEX, TXP, TXL, TXB | 15/67 (22.39%) |
+| FP | NOP, MOV, MUL, ADD, MAD, DP3, DP4, MIN, MAX, FRC, FLR, TEX, TXP, TXD, TXL, TXB | 16/67 (23.88%) |
 
 - `rsx_vertex`: float4 `[[attribute(n)]]` for each used input 0–15. VP R0–31,
   direct constants 0–467, vector masks, swizzle, abs/negate, saturation and
@@ -190,7 +190,11 @@ neither instruction variants nor game compatibility.
   TXP needs the projected W lane even if the destination mask only writes X.
   Like `Program/GLSLCommon.cpp`, TXL and TXB use source 0 XY and **source
   1 X** for explicit `level()` or derivative `bias()` respectively, after
-  modifiers and swizzle. TXD, bump, expand and vertex sampling are unsupported.
+  modifiers and swizzle. TXD uses source 0 XY for the coordinates and
+  `gradient2d(source1.xy, source2.xy)` for the X and Y derivatives. All three
+  pairs must be readable after swizzling, even for a partial result mask.
+  Remap the sampled RGBA before saturation, half conversion and masked writes.
+  Bump, expand, DDX/DDY instructions and vertex sampling remain unsupported.
 - On a miss `newLibraryWithSource` compiles MSL 2.4 synchronously on the RSX
   thread; `newFunctionWithName` must also succeed. A 64-entry per-device LRU
   retains libraries, functions and layouts or negative results until eviction
@@ -203,19 +207,39 @@ neither instruction variants nor game compatibility.
 
 `MTLTexture.h` validates the raw NV4097 state without throwing on bad enums.
 Only FP-referenced units need to be enabled and supported. Require normalized
-local 2D, no cube or stored border (`BORDER_COLOR` bit set), identity remap
-`0xAAE4`, a nonzero declared level count, zero FILTER bias, 1× anisotropy
-and no aniso bias, signed conversion, gamma, expansion or alpha kill. Reject
-main memory, render-target feedback and any overlap with a cached GPU surface.
-No sampling from a placeholder image or a previous draw's bindings.
+local 2D, no cube or stored border (`BORDER_COLOR` bit set), a nonzero declared
+level count, zero FILTER and anisotropy biases, no signed conversion, gamma,
+expansion or alpha kill. Reject main memory, render-target feedback and any
+overlap with a cached GPU surface. No sampling from a placeholder image or
+a previous draw's bindings. These formats are **sampled images**, not new
+render-target, transfer or display formats.
 
-| Guest format | Linear (`LN`) | Packed (`SZ`) | CPU conversion to BGRA8Unorm |
+| Guest format | Guest block | Packed (`SZ`) | CPU conversion to BGRA8Unorm, before CONTROL1 |
 | --- | --- | --- | --- |
-| A8R8G8B8 | Pitched texel rows | Power-of-two dimensions, rectangular Morton order, X bit first | `A R G B` → `B G R A`, preserving alpha |
-| DXT1 | Pitched 8-byte blocks | Tight block rows | BC1 including transparent selectors |
-| DXT23 (DXT3) | Pitched 16-byte blocks | Tight block rows | BC2 explicit 4-bit alpha |
-| DXT45 (DXT5) | Pitched 16-byte blocks | Tight block rows | BC3 interpolated alpha |
+| B8 | 1 byte | Morton | `B B B FF` (L8-like) |
+| G8B8 | 2 bytes | Morton | Guest `G B` → `B G B G`; not automatically A8L8 |
+| R5G6B5, R6G5B5 | 2 bytes | Morton | RGB in the named bit widths, opaque alpha |
+| A1R5G5B5, D1R5G5B5, R5G5B5A1 | 2 bytes | Morton | High or low alpha bit → 0/255; ignore D and use 255 |
+| A4R4G4B4 | 2 bytes | Morton | Expand each nibble to 8 bits, including A |
+| A8R8G8B8, D8R8G8B8 | 4 bytes | Morton | `A R G B` → `B G R A`; ignore D and use 255 |
+| COMPRESSED_B8R8_G8R8, COMPRESSED_R8B8_R8G8 | 4 bytes per 2×1 | Tight block rows | `B R0 G R1` or `R0 B R1 G` → two opaque pixels sharing B/G |
+| DXT1 | 8 bytes per 4×4 | Tight block rows | BC1 including transparent selectors |
+| DXT23 (DXT3) | 16 bytes per 4×4 | Tight block rows | BC2 explicit 4-bit alpha |
+| DXT45 (DXT5) | 16 bytes per 4×4 | Tight block rows | BC3 interpolated alpha |
 
+- Linear (`LN`) images use pitched rows of the listed blocks. Handle 16-bit
+  words as big-endian and round each UNORM component to the nearest byte.
+  Use the base channel mapping in `VK/VKFormats.cpp` and the byte order in
+  `Common/TextureUtils.cpp`. In particular, the two shared-channel formats
+  are **not** a YUV-to-RGB conversion. Require a complete pair even at an odd
+  right edge; discard only its invisible second pixel.
+- Morton is X-bit first as in `Utils/image_utils.hpp`. Accept complete runs
+  of square tiles: the shorter axis must be a power of two and divide the
+  longer one. The low bits interleave inside the square; remaining long-axis
+  bits select consecutive squares. This includes all power-of-two rectangles
+  and some NPOT images (e.g. 12×4 and 4×12). Each halved level still tiles
+  exactly, reaching a single row or column. Reject other shapes rather than
+  assuming holes or padding beyond the tight span in `Common/TextureUtils.cpp`.
 - Like `Common/TextureUtils.cpp`, 2D DXT does **not** interleave block
   addresses or byte-swap endpoints. Round up to whole 4×4 blocks, decode
   with the repo's `3rdparty/bcdec/bcdec.hpp` and clip edge blocks. Packed
@@ -223,7 +247,7 @@ No sampling from a placeholder image or a previous draw's bindings.
   `ThemeSceneRenderer.supportsBC` checks `supportsBCTextureCompression` only
   from iOS 16.4. Use CPU decode on every device for the iOS 15.5 path.
 - Clamp the declared count as in `RSXTexture.cpp`: up to the 1×1 level for
-  ARGB (at most 13 levels), or until the smaller DXT axis has one block.
+  non-DXT formats (at most 13 levels), or until the smaller DXT axis has one block.
   Retain single-level edge blocks; require power-of-two axes for multi-level
   DXT. Halve each texel axis independently, rounding down to at least one.
   Linear levels retain the register pitch, packed levels recompute tight
@@ -247,8 +271,21 @@ No sampling from a placeholder image or a previous draw's bindings.
   Overlapping replacements and framebuffer binds evict entries. Use the
   surface invalidation hooks for notifications, DMA, blits, context changes
   and command errors. This cannot recover GPU-only contents after eviction.
+- For these formats `RSXTexture.cpp` uses the ordinary ARGB encoding in
+  `Utils/color_utils.hpp`. CONTROL1 bits 0–7 select source A/R/G/B in two-bit
+  fields, low to high for output A/R/G/B. Bits 8–15 select zero, one or the
+  selected channel (0/1/2). Reject mode 3 or any high word. `0xAAE4` is
+  identity, `0xAA6C` exchanges R/B and `0xAAFE` makes G8B8 read as RGB=B,
+  A=G. Convert to RGBA indices into `[R,G,B,A,0,1]`. For textured draws only,
+  `setFragmentBytes` supplies 16 `uchar4` entries at **fragment** buffer 1,
+  indexed by the original unit. The MSL helper remaps the filtered sample.
+  Two units can use different remaps of one upload without new shader keys,
+  image views, duplicated textures or changes to in-flight draws.
 - Cache up to 128 sampler states by S/T wrap, independent min/mag filters,
-  mip filter and effective LOD clamps. Map wrap → repeat, mirror → mirror repeat, clamp and
+  mip filter, effective LOD clamps and maximum anisotropy. CONTROL0 bits 4–6
+  select 1/2/4/6/8/10/12/16× for `MTLSamplerDescriptor.maxAnisotropy`.
+  Follow `fragment_texture::max_aniso()` for valid configuration overrides
+  outside strict mode. Map wrap → repeat, mirror → mirror repeat, clamp and
   clamp-to-edge → clamp-to-edge as in Vulkan. Reject border and mirror-once
   modes. Minifiers 1–2 use level zero; 3–4 choose the nearest mip and 5–6
   interpolate mips. Odd minifiers use nearest texels, even ones linear.
@@ -372,7 +409,8 @@ Run `python3 ios/tests/test_metal_renderer.py -v` on a C++20 host. This exercise
 selection, layout, clipping, byte order, scaling, surface keys, guest tags,
 eviction, clear masks, golden MSL, opcode and malformed-input rejection,
 constant packing, attribute conversion, index expansion, register gating,
-texture decoding, rectangular swizzles, mip offsets, LOD clamps, transfer
+texture decoding, rectangular swizzles, mip offsets, LOD clamps, all low-word
+remap encodings, anisotropy, TXD operands, transfer
 regions, readback byte order, guest changes, sampler keys, sparse
 bindings, mock compile failures and pipeline keys, not the Apple SDK, VM or GPU.
 
@@ -406,13 +444,29 @@ the color target as input, request zero levels or cross local memory's end:
 expect no geometry and recovery on the next valid draw. Rotate more than 32
 images with all slots busy and inspect memory and command-buffer errors.
 
+With the same triangle try `FORMAT=0x0001A429`, `CONTROL3=6` and 565 words
+`F800 07E0` then `001F FFFF` in big-endian order with two padding bytes per
+row. Check the colors and opaque alpha. Change CONTROL1 to `0xAA6C` and
+inspect R/B exchange with the same upload and PSO. Sample that address from
+two slots with independent remaps. For `FORMAT=0x0001AB29`, `0xAAFE` must
+map bytes `40 C0` to RGBA `C0 C0 C0 40`. Capture fragment buffer 1, including
+sparse slots. Try each alpha endpoint and an odd-width shared-channel row.
+For packed 12×4 RGB565 use `FORMAT=0x00048429`, `IMAGE_RECT=0x000C0004`,
+distinct tiles and mip offsets 0, 96, 120 and 126. Repeat transposed.
+Reject 5×3 Morton, a short final pair or CONTROL1 `0xABE4` on any referenced
+unit; verify no geometry pass, then recovery on the next supported draw.
+
 For mip testing use `FORMAT=0x0003A529`, `IMAGE_RECT=0x00040004`,
 `CONTROL3=20`, `FILTER=0x02060000`. Fill 4×4, 2×2 and 1×1 with distinct
 colors at guest byte offsets 0, 80 and 120. `CONTROL0=0x88008000` pins
 level 1. Restore `0x80060000` and test TXL with source 1 X = 0, 1, 1.5, 2,
 then TXB on minified geometry. Inspect the three Metal levels and change
 only the last guest texel. Check nearest vs linear mips, a truncated tail,
-packed rectangular Morton, and an 8×8 → 4×4 DXT chain.
+packed rectangular Morton, and an 8×8 → 4×4 DXT chain. For TXD on the 4×4
+pattern, use constant XY and gradients `(.5,0)` and `(0,.5)` to select level 1
+at 1× (swizzle XY and ZW of one `(.5,0,0,.5)` literal). With anisotropy
+override off, switch CONTROL0 to `0x80060040` and
+check the 8× sampler and unchanged upload/PSO on oblique minification.
 
 Blit the cleared/drawn 64×64 target to a different pitched local buffer via
 NV3089. Test 1:1 and `DS_DX=DT_DY=0x00080000` (2×) with ZOH, a nonzero
@@ -456,7 +510,7 @@ Rough effort for one engineer familiar with RSX and Metal, not game compatibilit
 | Stage | Exit criterion | Effort |
 | --- | --- | --- |
 | Bring-up | Apple build, device smoke test, lifecycle and GPU capture | 2–4 days |
-| Textures | Validate mip uploads and samplers on device, then expand formats, remaps and memory coverage | 2–4 weeks |
+| Textures | Validate color decoding, remaps, gradients and anisotropy on device; extend mapped-memory and cube/volume coverage | 2–4 weeks |
 | Surfaces | Track color/depth aliases and cache invalidation; pass guest clear, blit and readback tests | 3–6 weeks |
 | Shaders | Validate compiled subset and bindings; expand precision, control flow, texture and export support | 4–8 weeks |
 | Geometry and pipeline cache | Validate first draws, then expand fetch modes, fixed-function coverage, batching and cache policy | 3–6 weeks |

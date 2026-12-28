@@ -106,6 +106,7 @@ kernel void fit_scanout(texture2d<float, access::read> image [[texture(0)]],
 		descriptor.tAddressMode = wrap(key.wrap_t);
 		descriptor.minFilter = key.min_linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
 		descriptor.magFilter = key.mag_linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+		descriptor.maxAnisotropy = key.anisotropy;
 		switch (key.mip)
 		{
 		case mtl::texture::mip_filter::none: descriptor.mipFilter = MTLSamplerMipFilterNotMipmapped; break;
@@ -384,7 +385,8 @@ struct MTLGSRender::metal_state
 		{
 			if (!(required & (1u << index))) continue;
 			auto& unit = draw.units[index];
-			const auto& [image, key] = unit.binding;
+			const auto& image = unit.binding.image;
+			const auto& key = unit.binding.sampler;
 			const u32 bytes = static_cast<u32>(image.source_bytes());
 			if (bytes > source_budget || image.decoded_bytes() > decoded_budget || !read_stream({image.address, bytes})) break;
 			source_budget -= bytes;
@@ -539,9 +541,10 @@ struct MTLGSRender::metal_state
 		};
 
 		u16 supported = 0;
+		const u32 aniso_override = g_cfg.video.strict_rendering_mode ? 0 : g_cfg.video.anisotropic_level_override.get();
 		for (u32 index = 0; index < draw.units.size(); ++index)
 		{
-			if (const auto binding = mtl::texture::describe(regs, index, local_size))
+			if (const auto binding = mtl::texture::describe(regs, index, local_size, aniso_override))
 			{
 				draw.units[index].binding = *binding;
 				supported |= 1u << index;
@@ -1201,13 +1204,18 @@ bool MTLGSRender::end_draw()
 		[encoder setVertexBytes:draw.viewport.data() length:sizeof(draw.viewport) atIndex:bindings::viewport_buffer];
 		if (draw.vertex_constants) [encoder setVertexBuffer:draw.vertex_constants offset:0 atIndex:bindings::constant_buffer];
 		if (draw.fragment_constants) [encoder setFragmentBuffer:draw.fragment_constants offset:0 atIndex:bindings::constant_buffer];
+		std::array<mtl::texture::channel_map, rsx::limits::fragment_textures_count> remaps{};
+		bool textured = false;
 		for (u32 index = 0; index < draw.units.size(); ++index)
 		{
 			const auto& unit = draw.units[index];
 			if (!unit.texture) continue;
+			textured = true;
+			remaps[index] = unit.binding.remap;
 			[encoder setFragmentTexture:unit.texture atIndex:index];
 			[encoder setFragmentSamplerState:unit.sampler atIndex:index];
 		}
+		if (textured) [encoder setFragmentBytes:remaps.data() length:sizeof(remaps) atIndex:bindings::fragment_remap_buffer];
 		if (draw.indices)
 			[encoder drawIndexedPrimitives:draw.primitive indexCount:draw.count indexType:MTLIndexTypeUInt32 indexBuffer:draw.indices indexBufferOffset:0];
 		else
