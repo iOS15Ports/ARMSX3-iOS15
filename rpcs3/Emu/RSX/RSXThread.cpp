@@ -663,6 +663,13 @@ namespace rsx
 			}
 		}
 
+#ifdef HAVE_METAL
+		if (g_cfg.misc.use_native_interface && g_cfg.video.renderer == video_renderer::metal)
+		{
+			m_overlay_manager = g_fxo->init<rsx::overlays::display_manager>(0);
+		}
+#endif
+
 		// The renderer is created last, after any savestate data is loaded
 		const auto create_renderer = [this]()
 		{

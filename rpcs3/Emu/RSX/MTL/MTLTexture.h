@@ -58,6 +58,7 @@ namespace mtl::texture
 		u16 levels = 1;
 		rsx::texture_dimension_extended dimension = texture_dimension_2d;
 		u16 depth = 1;
+		u32 io = memory::local;
 
 		bool operator==(const image_key&) const = default;
 
@@ -129,7 +130,7 @@ namespace mtl::texture
 			const auto storage = block();
 			if (!storage.bytes || !width || !height || width > scanout::max_dimension || height > scanout::max_dimension ||
 				address % storage.bytes || pitch % storage.bytes ||
-				address < rsx::constants::local_mem_base || local_size > scanout::max_local_bytes || (swizzled && pitch != row_bytes()))
+				(swizzled && pitch != row_bytes()))
 				return false;
 			switch (dimension)
 			{
@@ -154,7 +155,7 @@ namespace mtl::texture
 				return false;
 			const auto chain = layout();
 			return chain.source_bytes && chain.source_bytes <= max_bytes && chain.decoded_bytes <= max_bytes &&
-				address + chain.source_bytes <= u64{rsx::constants::local_mem_base} + local_size;
+				memory::valid_range(address, address + chain.source_bytes, io, local_size);
 		}
 	};
 
@@ -230,7 +231,8 @@ namespace mtl::texture
 		channel_map remap;
 	};
 
-	inline std::optional<binding> describe(const rsx::rsx_state& regs, u32 unit, u32 local_size, u32 aniso_override = 0)
+	template <typename Map>
+	std::optional<binding> describe(const rsx::rsx_state& regs, u32 unit, u32 local_size, u32 aniso_override, Map map_main)
 	{
 		if (unit >= regs.fragment_textures.size()) return std::nullopt;
 		const auto& raw = regs.registers;
@@ -240,26 +242,27 @@ namespace mtl::texture
 		const u32 address = raw[NV4097_SET_TEXTURE_ADDRESS + base];
 		const u32 filter = raw[NV4097_SET_TEXTURE_FILTER + base];
 		const u32 offset = raw[NV4097_SET_TEXTURE_OFFSET + base] & 0x7fff'ffff;
-		constexpr u32 local = (CELL_GCM_LOCATION_LOCAL + 1) | (CELL_GCM_TEXTURE_BORDER_COLOR << 3);
+		const bool main = (format & 3) == CELL_GCM_LOCATION_MAIN + 1;
+		constexpr u32 flags = CELL_GCM_TEXTURE_BORDER_COLOR << 3;
 		constexpr u32 aniso_bias_remap_gamma = (15u << 4) | (15u << 12) | (0xffu << 20);
 		constexpr u32 lod_bias_signed = 0x1fff | (15u << 28);
 		if (!(control >> 31) || (control & (1u << 2)) ||
 			(address & aniso_bias_remap_gamma) || (filter & lod_bias_signed) ||
-			local_size > scanout::max_local_bytes || offset >= local_size)
+			(!main && ((format & 3) != CELL_GCM_LOCATION_LOCAL + 1 || local_size > scanout::max_local_bytes || offset >= local_size)))
 			return std::nullopt;
 
 		const u32 rect = raw[NV4097_SET_TEXTURE_IMAGE_RECT + base];
 		const u32 control3 = raw[NV4097_SET_TEXTURE_CONTROL3 + unit];
 		const u8 type = static_cast<u8>(format >> 8);
-		image_key image{rsx::constants::local_mem_base + offset, control3 & 0xfffff,
+		image_key image{main ? 0u : rsx::constants::local_mem_base + offset, control3 & 0xfffff,
 			static_cast<u16>(rect >> 16), static_cast<u16>(rect), static_cast<u8>(type & ~CELL_GCM_TEXTURE_LN), !(type & CELL_GCM_TEXTURE_LN)};
-		switch (format & 0xff)
+		switch (format & 0xfc)
 		{
-		case local | (CELL_GCM_TEXTURE_DIMENSION_2 << 4): break;
-		case local | (CELL_GCM_TEXTURE_DIMENSION_2 << 4) | (1u << 2):
+		case flags | (CELL_GCM_TEXTURE_DIMENSION_2 << 4): break;
+		case flags | (CELL_GCM_TEXTURE_DIMENSION_2 << 4) | (1u << 2):
 			image.dimension = texture_dimension_cubemap;
 			break;
-		case local | (CELL_GCM_TEXTURE_DIMENSION_3 << 4):
+		case flags | (CELL_GCM_TEXTURE_DIMENSION_3 << 4):
 			image.dimension = texture_dimension_3d;
 			image.depth = static_cast<u16>(control3 >> 20);
 			break;
@@ -267,10 +270,20 @@ namespace mtl::texture
 		}
 		if (image.swizzled) image.pitch = image.row_bytes();
 		image.levels = std::min(static_cast<u16>(format >> 16), image.level_limit());
+		if (main)
+		{
+			image.io = offset;
+			image.address = map_main(offset, image.source_bytes());
+		}
 		const auto sampler = decode_sampler(address, filter, control, image.levels, aniso_override, image.dimension);
 		const auto remap = decode_remap(raw[NV4097_SET_TEXTURE_CONTROL1 + base]);
 		if (!sampler || !remap || !image.valid(local_size)) return std::nullopt;
 		return binding{image, *sampler, *remap};
+	}
+
+	inline std::optional<binding> describe(const rsx::rsx_state& regs, u32 unit, u32 local_size, u32 aniso_override = 0)
+	{
+		return describe(regs, unit, local_size, aniso_override, [](u32, u64) { return 0u; });
 	}
 
 	constexpr u8 unorm8(u32 bits, u32 mask)
@@ -404,7 +417,8 @@ namespace mtl::texture
 		{
 			const auto level = chain.subresource(face, index);
 			const image_key key{static_cast<u32>(image.address + level.source_offset), level.pitch, level.width, level.height,
-				image.format, image.swizzled, 1, image.dimension == texture_dimension_3d ? texture_dimension_3d : texture_dimension_2d, level.depth};
+				image.format, image.swizzled, 1, image.dimension == texture_dimension_3d ? texture_dimension_3d : texture_dimension_2d, level.depth,
+				image.io == memory::local ? memory::local : static_cast<u32>(image.io + level.source_offset)};
 			if (!decode_level(key, source.subspan(level.source_offset), output.subspan(level.decoded_offset))) return false;
 		}
 		return true;

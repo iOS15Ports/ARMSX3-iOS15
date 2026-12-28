@@ -12,6 +12,20 @@ namespace mtl::draw
 	constexpr u32 max_fetch_bytes = 16 * 1024 * 1024;
 	using attribute = std::array<float, 4>;
 
+	inline framebuffer framebuffer_keys(const rsx::framebuffer_layout& layout, const rsx::rsx_state& regs)
+	{
+		auto keys = attachments(layout);
+		for (u32 index = 0; index < keys.size(); ++index)
+		{
+			if (!keys[index].address) continue;
+			const bool depth = index == keys.size() - 1;
+			const u32 dma = depth ? regs.surface_z_dma() : regs.surface_dma(index);
+			if (dma == CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER || dma == CELL_GCM_LOCATION_MAIN)
+				keys[index].io = depth ? regs.surface_z_offset() : regs.surface_offset(index);
+		}
+		return keys;
+	}
+
 	constexpr std::optional<blend_key> decode_blend(u32 enabled, u32 equation, u32 source, u32 destination)
 	{
 		if (!enabled)
@@ -32,9 +46,11 @@ namespace mtl::draw
 	inline bool configure_state(const rsx::rsx_state& regs, pipeline_key& key)
 	{
 		const auto& raw = regs.registers;
+		const auto aa = static_cast<rsx::surface_antialiasing>((raw[NV4097_SET_SURFACE_FORMAT] >> 12) & 15);
 		if (raw[NV4097_SET_SHADE_MODE] != CELL_GCM_SMOOTH || regs.clip_planes_mask() || regs.two_side_light_en() ||
 			regs.point_sprite_enabled() || regs.polygon_stipple_enabled() || raw[NV4097_SET_ALPHA_TEST_ENABLE] ||
-			regs.msaa_enabled() || regs.msaa_alpha_to_coverage_enabled() || regs.msaa_alpha_to_one_enabled() || regs.msaa_sample_mask() != 0xffff ||
+			!key.samples || key.samples != sample_count(aa) || regs.msaa_enabled() != (key.samples > 1) ||
+			regs.msaa_alpha_to_coverage_enabled() || regs.msaa_alpha_to_one_enabled() || regs.msaa_sample_mask() != 0xffff ||
 			regs.framebuffer_srgb_enabled() || regs.dither_enabled() || regs.logic_op_enabled() || regs.surface_is_swizzle_remapped() ||
 			raw[NV4097_SET_FRONT_POLYGON_MODE] != CELL_GCM_POLYGON_MODE_FILL || raw[NV4097_SET_BACK_POLYGON_MODE] != CELL_GCM_POLYGON_MODE_FILL ||
 			raw[NV4097_SET_POLY_SMOOTH_ENABLE] || regs.poly_offset_fill_enabled() || regs.stencil_test_enabled() || regs.depth_bounds_test_enabled() ||

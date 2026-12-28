@@ -82,6 +82,43 @@ int main()
 """
 
 
+OVERLAY_DRIVER = r"""
+#include "MTLOverlay.h"
+#include <cassert>
+#include <array>
+#include <limits>
+
+using namespace mtl::overlay;
+static_assert(!vertex_count(3, true) && !vertex_count(2, false));
+static_assert(vertex_count(8, true) == 12 && vertex_count(5, false) == 5);
+static_assert(!vertex_count(max_vertices, true) && !vertex_count(~usz{}, false));
+static_assert(vertex_count(max_vertices, false) == max_vertices);
+
+int main()
+{
+	const viewport screen{{20, 10, 660, 370}, 1280, 720};
+	assert((screen.scissor({1280, -5, -1, 730}) == screen.area));
+	assert((screen.scissor({640, 360, 320, 180}) == areau{180, 100, 340, 190}));
+	assert((screen.scissor({1, 1, 3, 3}) == areau{20, 10, 22, 12}));
+	assert(!screen.scissor({1300, 0, 1500, 100}).width());
+	assert(!screen.scissor({0, 0, std::numeric_limits<float>::infinity(), 100}).height());
+	std::array<vertex, 8> points{{{0,0,0,0}, {1280,0,1,0}, {0,720,0,1}, {1280,720,1,1},
+		{641,360,0,2}, {645,360,1,2}, {641,364,0,3}, {645,364,1,3}}};
+	std::array<vertex, 12> output;
+	assert(screen.convert(points, true, true, output));
+	assert(output[0].x() == -1 && output[0].y() == 1 && output[5].x() == 1 && output[5].y() == -1);
+	assert(output[2].y() == output[3].y() && output[4].x() == 1 && output[4].y() == 1);
+	assert(output[6].x() > 0 && output[6].y() == 0 && output[6].w() == 2 && output[11].w() == 3);
+	const float snapped = output[6].x();
+	assert(screen.convert(points, false, false, std::span(output).first(8)) && output[4].x() < snapped);
+	assert(!screen.convert(points, false, false, output));
+	assert((!viewport{{}, 0, 0}.convert(points, true, false, output)));
+	points[7].x() = std::numeric_limits<float>::quiet_NaN();
+	assert(!screen.convert(points, true, false, output));
+}
+"""
+
+
 SURFACE_DRIVER = r"""
 #include "MTLSurface.h"
 #include "Emu/RSX/Utils/color_utils.hpp"
@@ -186,6 +223,53 @@ void test_framebuffer()
 	const auto clipped = clear_region(layout, {1, 1, 4096, 4096});
 	assert(clipped.x1 == 1 && clipped.y1 == 1 && clipped.x2 == 3 && clipped.y2 == 2);
 	assert(!clear_region(layout, {3, 1, 4, 2}).x2 && !clear_region(layout, {0, 1, 3, 1}).y2);
+}
+
+void test_samples()
+{
+	using enum rsx::surface_antialiasing;
+	rsx::framebuffer_layout layout{};
+	layout.width = 3;
+	layout.height = 2;
+	layout.target = rsx::surface_target::surface_a;
+	layout.raster_type = rsx::surface_raster_type::linear;
+	layout.color_format = first.color;
+	layout.color_addresses[0] = base;
+	layout.actual_color_pitch[0] = 32;
+	layout.depth_format = z16.depth;
+	layout.zeta_address = base + 128;
+	layout.actual_zeta_pitch = 16;
+	layout.aa_factors[0] = 2;
+	for (const auto mode : {diagonal_centered_2_samples, square_centered_4_samples, square_rotated_4_samples})
+	{
+		layout.aa_mode = mode;
+		const u32 samples = mode == diagonal_centered_2_samples ? 2 : 4;
+		layout.aa_factors[1] = samples / 2;
+		auto keys = attachments(layout);
+		const auto key = keys[0];
+		assert(can_bind(layout, keys, 0, 256) && can_bind(layout, keys, 4, 256));
+		assert(key.samples() == samples && key.texture_bytes() == samples * 24 && keys.back().texture_bytes() == samples * 24);
+		const u32 bytes = 32 * (samples - 1) + 24;
+		assert(key.end() == base + bytes && key.valid(bytes) && !key.valid(bytes - 1));
+		assert(keys.back().end() == base + 128 + 16 * (samples - 1) + 12);
+		assert(key != key.expanded() && key.expanded().end() == key.end() && key.expanded().samples() == 1);
+		assert(!key.matches(base, {3, 2, 32, image.color, 44}));
+		assert(key.matches(base, {6, samples, 32, image.color, bytes}));
+		rsx::clear_state clear{};
+		clear.color_mask = RSX_GCM_CLEAR_COLOR_RGBA_MASK;
+		auto full = plan_clear(key, clear, true, {});
+		assert(full && !plan_clear(key, clear, false, full->contents));
+		keys.back().address = base + bytes - 2;
+		assert(!can_bind(layout, keys, 0, 256));
+		keys[0].pitch = 20;
+		assert(!keys[0].valid(256));
+		surface_cache<int> cache;
+		cache.insert(key, 1, 32);
+		cache.invalidate(base + bytes - 1, base + bytes);
+		assert(!cache.find(key));
+	}
+	layout.aa_mode = static_cast<rsx::surface_antialiasing>(0xff);
+	assert(!can_bind(layout, attachments(layout), 0, 256));
 }
 
 void test_cache()
@@ -314,6 +398,7 @@ int main()
 {
 	test_scanout();
 	test_framebuffer();
+	test_samples();
 	test_cache();
 	test_clear();
 	std::map<pipeline_key, int> pipelines;
@@ -343,7 +428,11 @@ int main()
 	pipelines[key]++;
 	key.color_mask = RSX_GCM_CLEAR_COLOR_RGB_MASK;
 	pipelines[key]++;
-	assert(pipelines.size() == 13 && pipelines[key] == 1);
+	key.samples = 2;
+	pipelines[key]++;
+	key.samples = 4;
+	pipelines[key]++;
+	assert(pipelines.size() == 15 && pipelines[key] == 1);
 }
 """
 
@@ -442,6 +531,37 @@ void test_register_gate()
 	raw[NV4097_SET_SHADE_MODE] = CELL_GCM_SMOOTH;
 	pipeline_key key{};
 	assert(configure_state(regs, key) && key.winding == rsx::front_face::ccw && key.color_mask == 0xf0);
+	for (u32 count : {2, 3, 4})
+	{
+		key.samples = count;
+		raw[NV4097_SET_SURFACE_FORMAT] = CELL_GCM_SURFACE_A8R8G8B8 | ((count == 2 ? CELL_GCM_SURFACE_DIAGONAL_CENTERED_2 : CELL_GCM_SURFACE_SQUARE_ROTATED_4) << 12);
+		assert(!configure_state(regs, key));
+		for (u32 control : {0xffff0001u, 0xffff0011u, 0xffff0101u, 0x7fff0001u})
+		{
+			raw[NV4097_SET_ANTI_ALIASING_CONTROL] = control;
+			assert(configure_state(regs, key) == (count != 3 && control == 0xffff0001u));
+		}
+		raw[NV4097_SET_ANTI_ALIASING_CONTROL] = 0xffff0000;
+	}
+	key.samples = 1;
+	assert(!configure_state(regs, key));
+	raw[NV4097_SET_SURFACE_FORMAT] = CELL_GCM_SURFACE_A8R8G8B8;
+	rsx::framebuffer_layout layout{};
+	layout.target = rsx::surface_target::surface_a;
+	layout.raster_type = rsx::surface_raster_type::linear;
+	layout.color_format = rsx::surface_color_format::a8r8g8b8;
+	layout.color_addresses[0] = 0x200100;
+	layout.actual_color_pitch[0] = 256;
+	layout.width = layout.height = 64;
+	assert(!can_bind(layout, framebuffer_keys(layout, regs), 0, 65536));
+	raw[NV4097_SET_CONTEXT_DMA_COLOR_A] = CELL_GCM_CONTEXT_DMA_MEMORY_HOST_BUFFER;
+	raw[NV4097_SET_SURFACE_COLOR_AOFFSET] = 0x100;
+	const auto host = framebuffer_keys(layout, regs);
+	assert(host[0].io == 0x100 && can_bind(layout, host, 0, 65536));
+	raw[NV4097_SET_CONTEXT_DMA_COLOR_A] = CELL_GCM_LOCATION_MAIN;
+	assert(host == framebuffer_keys(layout, regs));
+	raw[NV4097_SET_SURFACE_COLOR_AOFFSET] += 4;
+	assert(!can_bind(layout, framebuffer_keys(layout, regs), 0, 65536));
 	for (u32 reg : {NV4097_SET_DITHER_ENABLE, NV4097_SET_STENCIL_TEST_ENABLE, NV4097_SET_DEPTH_BOUNDS_TEST_ENABLE,
 		NV4097_SET_ALPHA_TEST_ENABLE, NV4097_SET_LOGIC_OP_ENABLE, NV4097_SET_POLY_OFFSET_FILL_ENABLE, NV4097_SET_DEPTH_TEST_ENABLE})
 	{
@@ -550,6 +670,18 @@ constexpr auto pixels = []
 
 void test_writeback()
 {
+	constexpr surface_key msaa{base, 12, 1, 1, input.color, {}, rsx::surface_antialiasing::square_rotated_4_samples};
+	constexpr auto resolved = writeback(msaa, base, base + 20, 20);
+	static_assert(resolved && resolved->source == msaa.expanded() && resolved->destination == msaa.expanded());
+	static_assert(!color_surface(msaa, 20) && !writeback(msaa, base, base + 19, 20));
+	std::array<u8, 16> samples{};
+	assert(pack(*resolved, pixels, samples));
+	assert((samples == std::array<u8, 16>{3,2,1,0, 7,6,5,4, 15,14,13,12, 19,18,17,16}));
+	constexpr surface_key main{0x201000, 16, 3, 2, input.color, {}, rsx::surface_antialiasing::center_1_sample, 0x1000};
+	static_assert(writeback(main, 0, main.end(), 0) && !writeback(main, 0, main.end() - 1, 0));
+	static_assert(!main.matches(main.address, {3, 2, 16, scanout::format::xrgb, 28}));
+	static_assert(!surface_key{0x201000, 32, 3, 2, input.color, {}, msaa.aa, 0x1000}.valid(256));
+	static_assert(!surface_key{0x201000, 16, 3, 2, {}, rsx::surface_depth_format2::z16_uint, main.aa, 0x1000}.valid(256));
 	std::array<u8, 28> memory;
 	memory.fill(0xaa);
 	const auto read = [&](u32 address, u8* data, u32 size)
@@ -719,6 +851,68 @@ namespace fmt { [[noreturn]] void raw_verify_error(std::source_location, const c
 using namespace mtl::texture;
 constexpr u32 base = rsx::constants::local_mem_base;
 constexpr image_key linear{base, 12, 2, 2, CELL_GCM_TEXTURE_A8R8G8B8, false};
+
+void test_main()
+{
+	constexpr u32 page = mtl::memory::page_size, offset = page - 8;
+	struct mapping
+	{
+		std::array<u32, 4> ea{2 * page, 3 * page, ~0u, ~0u};
+		std::array<u32, 4> io{~0u, ~0u, 0, page};
+		u32 get_addr(u32 address) const { return ea.at(address / page) | (address % page); }
+	} table;
+	struct tile { bool bound; u32 location, offset, size; };
+	std::array<tile, 1> tiles{{{false, CELL_GCM_LOCATION_MAIN, page + 11, 32}}};
+	const auto map = [&](u32 start, u64 size) { return mtl::memory::map_main(start, size, 4 * page, table, tiles); };
+	assert(map(offset, 20) == 3 * page - 8 && map(0, 1) == 2 * page);
+	assert(!map(offset, 0) && !map(offset, ~0ull) && !map(~0u, 1) && !map(4 * page - 8, 9));
+	assert(!map(2 * page, 1));
+	tiles[0].bound = true;
+	assert(map(offset, 19) && !map(offset, 20));
+	tiles[0].location = CELL_GCM_LOCATION_LOCAL;
+	assert(map(offset, 20));
+	table.ea[1] = ~0u;
+	assert(map(offset, 8) && !map(offset, 9));
+	table.ea[1] = page;
+	assert(!map(offset, 9));
+	table.ea[1] = 3 * page;
+	table.io[3] = 0;
+	assert(!map(offset, 20));
+	table.io[3] = page;
+	table.ea[0] = base;
+	assert(!map(0, 4));
+	table.ea[0] = 2 * page;
+	rsx::rsx_state regs;
+	auto& raw = regs.registers;
+	raw.fill(0);
+	raw[NV4097_SET_TEXTURE_IMAGE_RECT] = 0x20002;
+	raw[NV4097_SET_TEXTURE_CONTROL0] = 0x80060000;
+	raw[NV4097_SET_TEXTURE_CONTROL1] = 0xaae4;
+	raw[NV4097_SET_TEXTURE_CONTROL3] = (2 << 20) | 12;
+	raw[NV4097_SET_TEXTURE_ADDRESS] = 0x30303;
+	raw[NV4097_SET_TEXTURE_FILTER] = 0x1010000;
+	for (u32 mode = 0; mode < 256; ++mode)
+	{
+		raw[NV4097_SET_TEXTURE_FORMAT] = 0x0002a500 | mode;
+		const u32 start = mode == 0x2e ? page - 128 : offset;
+		raw[NV4097_SET_TEXTURE_OFFSET] = start;
+		const auto item = describe(regs, 0, 0, 0, map);
+		assert(bool(item) == (mode == 0x2a || mode == 0x2e || mode == 0x3a));
+		if (!item) continue;
+		const auto key = item->image;
+		assert(key.io == start && key.address == 2 * page + start && key.end() > 3 * page);
+		std::vector<u8> bytes(key.source_bytes(), 123), decoded(key.decoded_bytes());
+		assert(decode_bgra(key, bytes, decoded) && std::all_of(decoded.begin(), decoded.end(), [](u8 byte) { return byte == 123; }));
+		cache<int> images;
+		images.insert(key, {1, {}}, 1);
+		images.insert(linear, {2, {}}, 1);
+		images.invalidate(3 * page, 4 * page);
+		assert(!images.find(key) && images.find(linear));
+		table.ea[1] = ~0u;
+		assert(!describe(regs, 0, 0, 0, map));
+		table.ea[1] = 3 * page;
+	}
+}
 
 void test_registers()
 {
@@ -1327,6 +1521,7 @@ void test_cache()
 
 int main()
 {
+	test_main();
 	test_registers();
 	test_dimensions();
 	test_remaps();
@@ -1413,6 +1608,13 @@ void test_color_triangle()
 	bound[0] = {rsx::constants::local_mem_base, 256, 64, 64, rsx::surface_color_format::a8r8g8b8};
 	const auto pair = mtl::prepare_pipeline(vs, fs, bound);
 	assert(pair && pair->vertex_inputs == 9 && vs.layout.varyings == 2 && fs.layout.varyings == 2);
+	bound[0].aa = rsx::surface_antialiasing::diagonal_centered_2_samples;
+	assert(mtl::prepare_pipeline(vs, fs, bound)->samples == 2);
+	bound.back().address = rsx::constants::local_mem_base + 0x10000;
+	bound.back().depth = rsx::surface_depth_format2::z16_uint;
+	assert(!mtl::prepare_pipeline(vs, fs, bound));
+	bound.back().aa = bound[0].aa;
+	assert(mtl::prepare_pipeline(vs, fs, bound)->samples == 2);
 	assert(!fs.layout.texture_samplers && vs.layout.constant_offsets.empty() && fs.layout.constant_offsets.empty());
 }
 
@@ -1467,8 +1669,8 @@ struct Colors { float4 color [[color(0)]]; };
 fragment Colors rsx_fragment(Varyings values [[stage_in]], constant float4* constants [[buffer(0)]], constant uchar4* remaps [[buffer(1)]], texture2d<float> tex5 [[texture(5)]], sampler samp5 [[sampler(5)]])
 {
     float4 r1 = float4(0.0f);
-    r1 = rsx_remap(tex5.sample(samp5, (values.v4).xy), remaps[5]);
     float4 r0 = float4(0.0f);
+    r1 = rsx_remap(tex5.sample(samp5, (values.v4).xy), remaps[5]);
     r0 = (r1 * constants[0]);
     return Colors{r0};
 }
@@ -1700,16 +1902,25 @@ void test_instructions()
 {
 	for (u32 opcode = 1; opcode < 32; ++opcode)
 	{
-		const bool accepted = opcode <= 5 || opcode == 7 || opcode == 9 || opcode == 10 || opcode == 14 || opcode == 15;
+		const bool accepted = opcode <= RSX_VEC_OPCODE_SSG && opcode != RSX_VEC_OPCODE_ARL;
 		assert(program(vp, vertex(opcode)).translate().error.empty() == accepted);
 		auto scalar = vertex(RSX_VEC_OPCODE_MOV);
 		scalar[1] |= opcode << 27;
 		rejected(vp, scalar);
+		scalar = vertex(RSX_VEC_OPCODE_NOP, 0, 2, vin, vin, vc);
+		scalar[0] &= ~(1u << 30);
+		scalar[1] |= (opcode << 27) | (6 << 12);
+		scalar[3] |= 15 << 17;
+		const auto result = program(vp, scalar).translate();
+		assert(result.error.empty() == (opcode == 1 || opcode == 2 || opcode == 4 || (opcode >= 13 && opcode <= 16)));
+		if (result.error.empty()) assert(!result.layout.vertex_inputs && result.layout.constant_offsets == words{96});
+		if (opcode == RSX_SCA_OPCODE_RCP) assert(result.source.find("result.position = float4(1.0f / (constants[0]).x);") != std::string::npos);
 	}
 	for (u32 opcode = 1; opcode < 128; ++opcode)
 	{
-		const bool accepted = opcode <= 6 || opcode == 8 || opcode == 9 || opcode == 16 || opcode == 17 || opcode == 23 || opcode == 24 ||
-			opcode == RSX_FP_OPCODE_TXD || opcode == RSX_FP_OPCODE_TXL || opcode == RSX_FP_OPCODE_TXB;
+		const bool accepted = opcode <= 17 || (opcode >= 21 && opcode <= 29) || (opcode >= 31 && opcode <= 37) ||
+			opcode == RSX_FP_OPCODE_DP2A || opcode == RSX_FP_OPCODE_TXL || opcode == RSX_FP_OPCODE_TXB ||
+			opcode == RSX_FP_OPCODE_DP2 || opcode == RSX_FP_OPCODE_DIV;
 		assert(program(fp, fragment(opcode)).translate().error.empty() == accepted);
 	}
 	auto matrix = vertex(RSX_VEC_OPCODE_NOP);
@@ -1747,6 +1958,136 @@ void test_instructions()
 	append(nop, {0, 0, 0, 0});
 	const auto dot = program(fp, nop).translate();
 	assert(dot.layout.constant_offsets == words{48} && dot.source.find("dot((constants[0]).xyz, (constants[0]).xyz)") != std::string::npos);
+}
+
+void test_precision_and_lanes()
+{
+	constexpr u32 temp = fin - 1;
+	auto half = fragment(RSX_FP_OPCODE_MOV);
+	half[0] ^= guest(1 | (2 << 1) | (1 << 7) | (1 << 22));
+	const u32 half2 = temp | (1 << 8) | (2 << 2);
+	auto mixed = half;
+	append(mixed, fragment(RSX_FP_OPCODE_DDX, 4, half2));
+	const auto result = program(fp, mixed).translate();
+	assert(result.source.find("h2 = float4(half4(values.v4));") != std::string::npos);
+	assert(result.source.find("r0 = dfdx(h2);") != std::string::npos);
+	auto full = fragment(RSX_FP_OPCODE_MOV);
+	full[0] ^= guest(1);
+	auto high_half = fragment(RSX_FP_OPCODE_MOV);
+	high_half[0] ^= guest(1 | 2 | (1 << 7) | (14 << 9));
+	append(full, high_half);
+	mixed = full;
+	append(mixed, fragment(RSX_FP_OPCODE_NOP));
+	rejected(fp, mixed);
+	mixed = full;
+	append(mixed, fragment(RSX_FP_OPCODE_DDX, 4, 0));
+	assert(program(fp, mixed).translate().source.find("dfdx(r0.xxxx)") != std::string::npos);
+	append(full, fragment(RSX_FP_OPCODE_DDX, 4, 0x15400));
+	rejected(fp, full);
+	auto overwrite = fragment(RSX_FP_OPCODE_MOV);
+	overwrite[0] ^= guest(1 | 2 | (14 << 9));
+	append(half, overwrite);
+	mixed = half;
+	append(mixed, fragment(RSX_FP_OPCODE_MOV, 4, half2));
+	rejected(fp, mixed);
+	append(half, fragment(RSX_FP_OPCODE_DDY, 4, 0x1fe00 | (half2 & 0x1ff)));
+	assert(program(fp, half).translate().source.find("dfdy(h2.wwww)") != std::string::npos);
+	auto packed = fragment(RSX_FP_OPCODE_PK2);
+	packed[0] ^= guest(1 | 2);
+	append(packed, fragment(RSX_FP_OPCODE_UP2, 4, temp | 4));
+	const auto unpack = program(fp, packed).translate();
+	assert(unpack.source.find("as_type<float>(half2((values.v4).xy))") != std::string::npos);
+	assert(unpack.source.find("as_type<half2>((r1).x).xyxy") != std::string::npos);
+	packed[5] |= guest(1 << 17);
+	rejected(fp, packed);
+	for (const auto opcode : {RSX_FP_OPCODE_DP2, RSX_FP_OPCODE_DP2A, RSX_FP_OPCODE_PK2, RSX_FP_OPCODE_RSQ,
+		RSX_FP_OPCODE_DDX, RSX_FP_OPCODE_DDY, RSX_FP_OPCODE_SGT})
+	{
+		auto code = overwrite;
+		append(code, fragment(opcode, 4, temp | 4));
+		assert(program(fp, code).translate().error.empty() == (opcode == RSX_FP_OPCODE_RSQ));
+	}
+	auto math = fragment(RSX_FP_OPCODE_DP2A, 4, fin, fin, fc);
+	append(math, {0, 0, 0, 0});
+	assert(program(fp, math).translate().source.find("dot((values.v4).xy, (values.v4).xy) + (constants[0]).x") != std::string::npos);
+}
+
+void test_flow()
+{
+	auto config = fp;
+	config.fragment_control |= RSX_SHADER_CONTROL_USES_KIL;
+	auto compare = fragment(RSX_FP_OPCODE_MOV);
+	compare[0] ^= guest(1 | (1 << 8) | (14 << 9) | (1 << 30));
+	compare[1] |= guest(1u << 30);
+	const u32 lt = (1u << 31) | (1 << 18);
+	const auto flow = [](u32 opcode, u32 condition, u32 alternative = 0, u32 end = 0) -> words
+	{
+		return {guest((1 << 30) | ((opcode & 63) << 24)), guest(condition), guest(((opcode >> 6) << 31) | alternative), guest(end)};
+	};
+	auto kill = compare;
+	append(kill, flow(RSX_FP_OPCODE_KIL, lt));
+	append(kill, fragment(RSX_FP_OPCODE_DDY));
+	const auto killed = program(config, kill).translate();
+	assert(killed.source.find("cc1.x = (values.v4).x;") != std::string::npos);
+	assert(killed.source.find("killed = killed || any(cc1.xxxx < float4(0.0f));") != std::string::npos);
+	assert(killed.source.find("discard_fragment();") > killed.source.find("dfdy(values.v4)"));
+	assert(killed.source.find("discard_fragment();") != std::string::npos);
+	kill[5] ^= guest(1 << 21);
+	rejected(config, kill);
+	kill[5] = guest(1 << 18);
+	rejected(config, kill);
+	auto init = fragment(RSX_FP_OPCODE_MOV);
+	init[0] ^= guest(1 | (1 << 8));
+	auto predicated = fragment(RSX_FP_OPCODE_STR);
+	predicated[1] = guest((5 << 18) | (0xe4 << 21));
+	rejected(fp, predicated);
+	append(init, predicated);
+	assert(program(fp, init).translate().source.find("select(r0, float4(1.0f), cc0 != float4(0.0f))") != std::string::npos);
+	auto code = compare;
+	append(code, flow(RSX_FP_OPCODE_IFE, lt, 16, 20));
+	auto literal = fragment(RSX_FP_OPCODE_MOV, 4, fc);
+	literal[0] ^= guest(1);
+	append(code, literal);
+	append(code, {0, 0, 0, 0});
+	auto other = fragment(RSX_FP_OPCODE_STR);
+	other[0] ^= guest(1);
+	append(code, other);
+	append(code, fragment(RSX_FP_OPCODE_NOP));
+	const auto branch = program(fp, code).translate();
+	assert(branch.layout.constant_offsets == words{48});
+	assert(branch.source.find("if (any(cc1.xxxx < float4(0.0f))) {\n    r0 = constants[0];\n    } else {\n    r0 = float4(1.0f);") != std::string::npos);
+	for (const auto& [alternative, end] : std::array<std::pair<u32, u32>, 7>{{{12,20}, {15,20}, {8,20}, {20,16}, {16,24}, {16,~0u}, {20,20}}})
+	{
+		auto bad = code;
+		bad[6] = guest((1u << 31) | alternative);
+		bad[7] = guest(end);
+		rejected(fp, bad);
+	}
+	code[16] ^= guest(1 << 9);
+	rejected(fp, code);
+	for (const auto opcode : {RSX_FP_OPCODE_TEX, RSX_FP_OPCODE_TXB, RSX_FP_OPCODE_DDX, RSX_FP_OPCODE_DDY})
+	{
+		code[16] = fragment(opcode)[0] ^ guest(1);
+		rejected(fp, code);
+	}
+	code[16] = fragment(RSX_FP_OPCODE_TXL)[0] ^ guest(1);
+	assert(program(fp, code).translate().layout.texture_samplers == (1 << 5));
+	for (u32 depth : {1, 8, 9})
+	{
+		auto nested = fragment(RSX_FP_OPCODE_MOV);
+		nested[0] ^= guest(1 | (1 << 8));
+		const u32 join = (depth + 2) * 4;
+		for (u32 level = 0; level < depth; ++level)
+			append(nested, flow(RSX_FP_OPCODE_IFE, 4 << 18, join, join));
+		append(nested, other);
+		append(nested, fragment(RSX_FP_OPCODE_NOP));
+		assert(program(fp, nested).translate().error.empty() == (depth <= 8));
+		if (depth == 8)
+		{
+			nested[6] = guest((1u << 31) | (join - 4));
+			rejected(fp, nested);
+		}
+	}
 }
 
 void test_rejection()
@@ -1815,6 +2156,8 @@ int main()
 	test_gradients();
 	test_typed_sampling();
 	test_instructions();
+	test_precision_and_lanes();
+	test_flow();
 	test_rejection();
 	test_eviction();
 }
@@ -1840,6 +2183,9 @@ class MetalLogic(unittest.TestCase):
 
     def test_surface_binding_cache_and_clear_masks(self):
         self.run_driver(SURFACE_DRIVER)
+
+    def test_overlay_geometry_and_clipping(self):
+        self.run_driver(OVERLAY_DRIVER)
 
     def test_geometry_upload_and_draw_state(self):
         self.run_driver(DRAW_DRIVER, standard="gnu++20")

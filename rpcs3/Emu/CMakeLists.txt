@@ -660,6 +660,9 @@ if(APPLE)
         RSX/MTL/MTLDraw.h
         RSX/MTL/MTLGSRender.h
         RSX/MTL/MTLGSRender.mm
+        RSX/MTL/MTLMemory.h
+        RSX/MTL/MTLOverlay.h
+        RSX/MTL/MTLOverlay.mm
         RSX/MTL/MTLScanout.h
         RSX/MTL/MTLShader.cpp
         RSX/MTL/MTLShader.h
@@ -672,7 +675,7 @@ if(APPLE)
         OBJCXX_STANDARD ${CMAKE_CXX_STANDARD}
         OBJCXX_STANDARD_REQUIRED ON
     )
-    set_source_files_properties(RSX/MTL/MTLGSRender.mm PROPERTIES
+    set_source_files_properties(RSX/MTL/MTLGSRender.mm RSX/MTL/MTLOverlay.mm PROPERTIES
         COMPILE_OPTIONS "-fobjc-arc;-fblocks;-Werror=unguarded-availability-new"
         SKIP_PRECOMPILE_HEADERS ON
     )

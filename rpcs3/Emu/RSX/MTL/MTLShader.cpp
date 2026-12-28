@@ -103,10 +103,33 @@ namespace mtl::shader
 			{RSX_VEC_OPCODE_MAD, RSX_FP_OPCODE_MAD, 3},
 			{RSX_VEC_OPCODE_DP3, RSX_FP_OPCODE_DP3, 2},
 			{RSX_VEC_OPCODE_DP4, RSX_FP_OPCODE_DP4, 2},
+			{RSX_VEC_OPCODE_DST, RSX_FP_OPCODE_DST, 2},
 			{RSX_VEC_OPCODE_MIN, RSX_FP_OPCODE_MIN, 2},
 			{RSX_VEC_OPCODE_MAX, RSX_FP_OPCODE_MAX, 2},
+			{RSX_VEC_OPCODE_SLT, RSX_FP_OPCODE_SLT, 2},
+			{RSX_VEC_OPCODE_SGE, RSX_FP_OPCODE_SGE, 2},
+			{RSX_VEC_OPCODE_SLE, RSX_FP_OPCODE_SLE, 2},
+			{RSX_VEC_OPCODE_SGT, RSX_FP_OPCODE_SGT, 2},
+			{RSX_VEC_OPCODE_SEQ, RSX_FP_OPCODE_SEQ, 2},
+			{RSX_VEC_OPCODE_SNE, RSX_FP_OPCODE_SNE, 2},
+			{RSX_VEC_OPCODE_STR, RSX_FP_OPCODE_STR, 0},
+			{RSX_VEC_OPCODE_SFL, RSX_FP_OPCODE_SFL, 0},
 			{RSX_VEC_OPCODE_FRC, RSX_FP_OPCODE_FRC, 1},
 			{RSX_VEC_OPCODE_FLR, RSX_FP_OPCODE_FLR, 1},
+			{0xff, RSX_FP_OPCODE_DP2, 2},
+			{0xff, RSX_FP_OPCODE_DP2A, 3},
+			{0xff, RSX_FP_OPCODE_LRP, 3},
+			{0xff, RSX_FP_OPCODE_DIV, 2},
+			{0xff, RSX_FP_OPCODE_RCP, 1},
+			{0xff, RSX_FP_OPCODE_RSQ, 1},
+			{0xff, RSX_FP_OPCODE_EX2, 1},
+			{0xff, RSX_FP_OPCODE_LG2, 1},
+			{0xff, RSX_FP_OPCODE_SIN, 1},
+			{0xff, RSX_FP_OPCODE_COS, 1},
+			{0xff, RSX_FP_OPCODE_PK2, 1},
+			{0xff, RSX_FP_OPCODE_UP2, 1},
+			{0xff, RSX_FP_OPCODE_DDX, 1},
+			{0xff, RSX_FP_OPCODE_DDY, 1},
 			{0xff, RSX_FP_OPCODE_TEX, 1},
 			{0xff, RSX_FP_OPCODE_TXP, 1},
 			{0xff, RSX_FP_OPCODE_TXD, 3},
@@ -144,12 +167,39 @@ namespace mtl::shader
 			case RSX_FP_OPCODE_MUL: return "(" + src[0] + " * " + src[1] + ")";
 			case RSX_FP_OPCODE_ADD: return "(" + src[0] + " + " + src[1] + ")";
 			case RSX_FP_OPCODE_MAD: return "fma(" + src[0] + ", " + src[1] + ", " + src[2] + ")";
+			case RSX_FP_OPCODE_DP2: return "float4(dot((" + src[0] + ").xy, (" + src[1] + ").xy))";
+			case RSX_FP_OPCODE_DP2A: return "float4(dot((" + src[0] + ").xy, (" + src[1] + ").xy) + (" + src[2] + ").x)";
 			case RSX_FP_OPCODE_DP3: return "float4(dot((" + src[0] + ").xyz, (" + src[1] + ").xyz))";
 			case RSX_FP_OPCODE_DP4: return "float4(dot(" + src[0] + ", " + src[1] + "))";
+			case RSX_FP_OPCODE_DST: return "float4(1.0f, (" + src[0] + ").y * (" + src[1] + ").y, (" + src[0] + ").z, (" + src[1] + ").w)";
 			case RSX_FP_OPCODE_MIN: return "min(" + src[0] + ", " + src[1] + ")";
 			case RSX_FP_OPCODE_MAX: return "max(" + src[0] + ", " + src[1] + ")";
+			case RSX_FP_OPCODE_SLT:
+			case RSX_FP_OPCODE_SGE:
+			case RSX_FP_OPCODE_SLE:
+			case RSX_FP_OPCODE_SGT:
+			case RSX_FP_OPCODE_SNE:
+			case RSX_FP_OPCODE_SEQ:
+			{
+				constexpr const char* compare[] = {" < ", " >= ", " <= ", " > ", " != ", " == "};
+				return "select(float4(0.0f), float4(1.0f), " + src[0] + compare[opcode - RSX_FP_OPCODE_SLT] + src[1] + ")";
+			}
+			case RSX_FP_OPCODE_STR: return "float4(1.0f)";
+			case RSX_FP_OPCODE_SFL: return "float4(0.0f)";
 			case RSX_FP_OPCODE_FRC: return "fract(" + src[0] + ")";
 			case RSX_FP_OPCODE_FLR: return "floor(" + src[0] + ")";
+			case RSX_FP_OPCODE_LRP: return "mix(" + src[2] + ", " + src[1] + ", " + src[0] + ")";
+			case RSX_FP_OPCODE_DIV: return "(" + src[0] + " / (" + src[1] + ").x)";
+			case RSX_FP_OPCODE_RCP: return "float4(1.0f / (" + src[0] + ").x)";
+			case RSX_FP_OPCODE_RSQ: return "float4(rsqrt(fabs((" + src[0] + ").x)))";
+			case RSX_FP_OPCODE_EX2: return "float4(exp2((" + src[0] + ").x))";
+			case RSX_FP_OPCODE_LG2: return "float4(log2((" + src[0] + ").x))";
+			case RSX_FP_OPCODE_SIN: return "float4(sin((" + src[0] + ").x))";
+			case RSX_FP_OPCODE_COS: return "float4(cos((" + src[0] + ").x))";
+			case RSX_FP_OPCODE_PK2: return "float4(as_type<float>(half2((" + src[0] + ").xy)))";
+			case RSX_FP_OPCODE_UP2: return "float4(as_type<half2>((" + src[0] + ").x).xyxy)";
+			case RSX_FP_OPCODE_DDX: return "dfdx(" + src[0] + ")";
+			case RSX_FP_OPCODE_DDY: return "dfdy(" + src[0] + ")";
 			case RSX_FP_OPCODE_TEX:
 			case RSX_FP_OPCODE_TXP:
 			case RSX_FP_OPCODE_TXD:
@@ -171,8 +221,12 @@ namespace mtl::shader
 
 		u32 read_mask(FP_opcode opcode, u32 mask, const shuffle& swizzle, u32 operand = 0, u32 coord_mask = 0)
 		{
+			if (opcode == RSX_FP_OPCODE_DST) mask &= operand ? 10 : 6;
+			if (opcode == RSX_FP_OPCODE_DP2 || opcode == RSX_FP_OPCODE_DP2A || opcode == RSX_FP_OPCODE_PK2) mask = operand == 2 ? 1 : 3;
 			if (opcode == RSX_FP_OPCODE_DP3) mask = 7;
 			if (opcode == RSX_FP_OPCODE_DP4) mask = 15;
+			if ((opcode >= RSX_FP_OPCODE_RCP && opcode <= RSX_FP_OPCODE_LG2) || opcode == RSX_FP_OPCODE_SIN || opcode == RSX_FP_OPCODE_COS ||
+				opcode == RSX_FP_OPCODE_UP2 || (opcode == RSX_FP_OPCODE_DIV && operand)) mask = 1;
 			if (samples_texture(opcode)) mask = coord_mask | (opcode == RSX_FP_OPCODE_TXP ? 8 : 0);
 			if (operand && (opcode == RSX_FP_OPCODE_TXL || opcode == RSX_FP_OPCODE_TXB)) mask = 1;
 			u32 result = 0;
@@ -195,10 +249,40 @@ namespace mtl::shader
 
 		struct emitter
 		{
+			static constexpr u32 half_base = rsx::assembler::FP::constants::register_file_max_len / 16;
+			static constexpr u32 cc_base = half_base * 2;
+			using masks = std::array<u8, cc_base + 2>;
+			struct branch
+			{
+				u32 alternative, end;
+				masks other_path;
+			};
+
 			bindings layout;
-			std::string body;
-			std::array<u8, rsx::assembler::FP::constants::register_file_max_len / 16> written{};
+			std::string declarations, body;
+			masks written{}, declared{};
+			std::vector<branch> branches;
+			bool kill = false;
 			u32 position = 0;
+
+			static std::string temp_name(u32 reg)
+			{
+				if (reg >= cc_base) return "cc" + to_string(reg - cc_base);
+				if (reg >= half_base) return "h" + to_string(reg - half_base);
+				return "r" + to_string(reg);
+			}
+
+			void invalidate_aliases(u32 reg, u32 mask)
+			{
+				for (u32 lane = 0; lane < 4; ++lane)
+				{
+					if (!(mask & (1u << lane))) continue;
+					if (reg < half_base / 2)
+						written[half_base + reg * 2 + lane / 2] &= ~(3u << (lane % 2 * 2));
+					else if (reg >= half_base && reg < cc_base)
+						written[(reg - half_base) / 2] &= ~(1u << (reg % 2 * 2 + lane / 2));
+				}
+			}
 
 			std::string constant(u32 offset)
 			{
@@ -220,8 +304,9 @@ namespace mtl::shader
 				}
 				else
 				{
-					name = "r" + to_string(reg);
-					if (!written[reg]) body += "    float4 " + name + " = float4(0.0f);\n";
+					name = temp_name(reg);
+					if (!declared[reg]) declarations += "    float4 " + name + " = float4(0.0f);\n";
+					declared[reg] = 1;
 					written[reg] |= mask;
 				}
 				if (mask != 15)
@@ -241,17 +326,22 @@ namespace mtl::shader
 				const D1 inst{words[1]};
 				const D2 data{words[2]};
 				const D3 dst{words[3]};
-				if (inst.sca_opcode != RSX_SCA_OPCODE_NOP) return "scalar opcode " + to_string(inst.sca_opcode);
-				if (inst.vec_opcode == RSX_VEC_OPCODE_NOP) return {};
+				const bool scalar = inst.sca_opcode != RSX_SCA_OPCODE_NOP;
+				if (scalar && inst.vec_opcode != RSX_VEC_OPCODE_NOP) return "dual-issue VP";
+				if (!scalar && inst.vec_opcode == RSX_VEC_OPCODE_NOP) return {};
 				const auto op = std::find_if(std::begin(operations), std::end(operations), [&](auto item) { return item.vertex == inst.vec_opcode; });
-				if (op == std::end(operations)) return "vector opcode " + to_string(inst.vec_opcode);
+				const bool homogeneous = inst.vec_opcode == RSX_VEC_OPCODE_DPH;
+				const bool sign = inst.vec_opcode == RSX_VEC_OPCODE_SSG;
+				if (!scalar && !homogeneous && !sign && op == std::end(operations)) return "vector opcode " + to_string(inst.vec_opcode);
 				if (control.cond != 7 || control.cond_update_enable_0 || control.cond_update_enable_1 || control.index_input || dst.index_const)
 					return "conditional or indexed VP";
 
-				const u32 mask = dst.vec_writemask_x | (dst.vec_writemask_y << 1) | (dst.vec_writemask_z << 2) | (dst.vec_writemask_w << 3);
-				const bool output = control.vec_result && dst.dst != 31;
-				const bool temp = control.dst_tmp != 63;
-				if (!mask || (!output && !temp) || (temp && control.dst_tmp >= 32)) return "invalid VP destination";
+				const u32 mask = scalar ? dst.sca_writemask_x | (dst.sca_writemask_y << 1) | (dst.sca_writemask_z << 2) | (dst.sca_writemask_w << 3)
+					: dst.vec_writemask_x | (dst.vec_writemask_y << 1) | (dst.vec_writemask_z << 2) | (dst.vec_writemask_w << 3);
+				const bool output = control.vec_result != scalar && dst.dst != 31;
+				const u32 reg = scalar ? dst.sca_dst_tmp : control.dst_tmp;
+				const bool temp = reg != 63;
+				if (!mask || (!output && !temp) || (temp && (reg >= 32 || (scalar && output)))) return "invalid VP destination";
 				u32 varying = 0;
 				if (output && dst.dst)
 				{
@@ -275,18 +365,21 @@ namespace mtl::shader
 				sources[1].src1 = data.src1;
 				sources[2].src2h = data.src2h;
 				sources[2].src2l = dst.src2l;
-				if (!sources[0].reg_type || !sources[1].reg_type || !sources[2].reg_type) return "invalid VP source";
+				if ((!scalar && (!sources[0].reg_type || !sources[1].reg_type)) || !sources[2].reg_type) return "invalid VP source";
 				const u32 absolute[] = {control.src0_abs, control.src1_abs, control.src2_abs};
 				operands args;
-				for (u32 arg = 0; arg < op->operands; ++arg)
+				const u32 count = scalar || sign ? 1 : homogeneous ? 2 : op->operands;
+				for (u32 arg = 0; arg < count; ++arg)
 				{
-					const u32 index = inst.vec_opcode == RSX_VEC_OPCODE_ADD && arg == 1 ? 2 : arg;
+					const u32 index = scalar || (inst.vec_opcode == RSX_VEC_OPCODE_ADD && arg == 1) ? 2 : arg;
 					const auto src = sources[index];
 					const shuffle swizzle{src.swz_x, src.swz_y, src.swz_z, src.swz_w};
+					const u32 lanes = scalar ? 1u << src.swz_x : homogeneous ? read_mask(arg ? RSX_FP_OPCODE_DP4 : RSX_FP_OPCODE_DP3, mask, swizzle)
+						: read_mask(sign ? RSX_FP_OPCODE_MOV : op->fragment, mask, swizzle, arg);
 					switch (src.reg_type)
 					{
 					case RSX_VP_REGISTER_TYPE_TEMP:
-						if (src.tmp_src >= 32 || (read_mask(op->fragment, mask, swizzle) & ~written[src.tmp_src])) return "undefined VP temporary";
+						if (src.tmp_src >= 32 || (lanes & ~written[src.tmp_src]) || !declared[src.tmp_src]) return "undefined VP temporary";
 						args[arg] = "r" + to_string(src.tmp_src);
 						break;
 					case RSX_VP_REGISTER_TYPE_INPUT:
@@ -300,29 +393,107 @@ namespace mtl::shader
 					}
 					args[arg] = modify(args[arg], swizzle, absolute[index], src.neg);
 				}
-				auto value = expression(op->fragment, args);
+				std::string value;
+				if (scalar)
+				{
+					const auto source = "(" + args[0] + ").x";
+					switch (inst.sca_opcode)
+					{
+					case RSX_SCA_OPCODE_MOV: value = source; break;
+					case RSX_SCA_OPCODE_RCP: value = "1.0f / " + source; break;
+					case RSX_SCA_OPCODE_RSQ: value = "rsqrt(max(" + source + ", 1e-10f))"; break;
+					case RSX_SCA_OPCODE_EX2: value = "exp2(" + source + ")"; break;
+					case RSX_SCA_OPCODE_LG2: value = "log2(max(" + source + ", 1e-10f))"; break;
+					case RSX_SCA_OPCODE_SIN: value = "sin(" + source + ")"; break;
+					case RSX_SCA_OPCODE_COS: value = "cos(" + source + ")"; break;
+					default: return "scalar opcode " + to_string(inst.sca_opcode);
+					}
+					value = "float4(" + value + ")";
+				}
+				else if (homogeneous) value = "float4(dot(float4((" + args[0] + ").xyz, 1.0f), " + args[1] + "))";
+				else if (sign) value = "sign(" + args[0] + ")";
+				else value = expression(op->fragment, args);
 				if (control.staturate) value = "saturate(" + value + ")";
-				if (temp) write(control.dst_tmp, mask, value);
-				if (output) write(varying, mask, temp ? "r" + to_string(control.dst_tmp) : value, true);
+				if (temp) write(reg, mask, value);
+				if (output) write(varying, mask, temp ? temp_name(reg) : value, true);
 				return {};
+			}
+
+			bool enter_instruction(u32 word)
+			{
+				while (!branches.empty())
+				{
+					auto& block = branches.back();
+					if (word < block.alternative) break;
+					if (word > block.alternative) return false;
+					if (word != block.end)
+					{
+						body += "    } else {\n";
+						block.alternative = block.end;
+						written.swap(block.other_path);
+						break;
+					}
+					body += "    }\n";
+					for (usz index = 0; index < written.size(); ++index) written[index] &= block.other_path[index];
+					branches.pop_back();
+				}
+				return true;
+			}
+
+			std::string condition(SRC0 first, u32 mask, bool flow) const
+			{
+				const u32 test = first.exec_if_lt | (first.exec_if_eq << 1) | (first.exec_if_gr << 2);
+				if (test == 7) return "true";
+				if (!test) return "false";
+				const u32 reg = cc_base + first.cond_reg_index;
+				const shuffle swizzle{first.cond_swizzle_x, first.cond_swizzle_y, first.cond_swizzle_z, first.cond_swizzle_w};
+				if (read_mask(RSX_FP_OPCODE_MOV, flow ? 15 : mask, swizzle) & ~written[reg]) return {};
+				constexpr const char* compare[] = {"", " < ", " == ", " <= ", " > ", " != ", " >= "};
+				const auto result = modify(temp_name(reg), swizzle, false, false) + compare[test] + "float4(0.0f)";
+				return flow ? "any(" + result + ")" : result;
 			}
 
 			std::string fragment(const std::array<u32, 4>& words, u32 offset, const state& config)
 			{
+				if (!enter_instruction(offset / 4)) return "branch into FP literal";
 				const OPDEST dst{words[0]};
 				const SRC0 first{words[1]};
 				const SRC1 second{words[2]};
 				const SRC2 third{words[3]};
 				const u32 opcode = dst.opcode | (second.opcode_hi << 6);
 				if (opcode == RSX_FP_OPCODE_NOP) return {};
+				const bool flow = opcode == RSX_FP_OPCODE_IFE || opcode == RSX_FP_OPCODE_KIL;
+				const auto predicate = condition(first, dst.write_mask, flow);
+				if (predicate.empty()) return "undefined FP condition";
+				if (flow)
+				{
+					if (!dst.no_dest || dst.set_cond || dst.exp_tex || dst.saturate || dst.prec) return "modified FP flow";
+					if (opcode == RSX_FP_OPCODE_KIL)
+					{
+						if (!kill) declarations += "    bool killed = false;\n";
+						kill = true;
+						body += "    killed = killed || " + predicate + ";\n";
+						return {};
+					}
+					const u32 alternative = second.else_offset, end = third.end_offset;
+					if (branches.size() >= 8 || (alternative | end) % 4 || alternative <= offset / 4 + 4 || alternative > end ||
+						end >= fragment_bytes / 4 || (!branches.empty() && end > branches.back().alternative)) return "invalid FP branch";
+					branches.push_back({alternative, end, written});
+					body += "    if (" + predicate + ") {\n";
+					return {};
+				}
 				const auto op = std::find_if(std::begin(operations), std::end(operations), [&](auto item) { return item.fragment == opcode; });
 				if (op == std::end(operations)) return "fragment opcode " + to_string(opcode);
-				if (!first.exec_if_lt || !first.exec_if_eq || !first.exec_if_gr || dst.set_cond || dst.no_dest ||
+				if (!branches.empty() && (opcode == RSX_FP_OPCODE_DDX || opcode == RSX_FP_OPCODE_DDY || opcode == RSX_FP_OPCODE_TEX ||
+					opcode == RSX_FP_OPCODE_TXP || opcode == RSX_FP_OPCODE_TXB)) return "implicit gradient in FP branch";
+				if (predicate == "false" || (predicate != "true" && dst.set_cond) || (dst.no_dest && !dst.set_cond) ||
 					dst.exp_tex || second.scale || second.src0_prec_mod || second.src1_prec_mod || second.src2_prec_mod ||
 					third.use_index_reg || third.perspective_corr)
 					return "conditional, indexed or modified FP";
-				const bool half = !(config.fragment_control & CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS);
-				if (!dst.write_mask || dst.dest_reg >= written.size() || dst.fp16 != half || (dst.prec && !(half && dst.prec == RSX_FP_PRECISION_HALF)))
+				const u32 dest = dst.dest_reg + (dst.fp16 ? half_base : 0);
+				if (!dst.write_mask || (!dst.no_dest && dst.dest_reg >= half_base) || (dst.prec && !(dst.fp16 && dst.prec == RSX_FP_PRECISION_HALF)) ||
+					(opcode == RSX_FP_OPCODE_PK2 && (dst.fp16 || dst.saturate)) ||
+					(opcode == RSX_FP_OPCODE_UP2 && (first.abs || first.neg || (first.reg_type == RSX_FP_REGISTER_TYPE_TEMP && first.fp16))))
 					return "unsupported FP destination or precision";
 				const auto texture = sampling_type(config.textures[dst.tex_num]);
 				if (samples_texture(opcode))
@@ -341,10 +512,12 @@ namespace mtl::shader
 					switch (src.reg_type)
 					{
 					case RSX_FP_REGISTER_TYPE_TEMP:
-						if (src.tmp_reg_index >= written.size() || src.fp16 != half || (lanes & ~written[src.tmp_reg_index]))
-							return "mixed width or undefined FP temporary";
-						args[arg] = "r" + to_string(src.tmp_reg_index);
+					{
+						const u32 reg = src.tmp_reg_index + (src.fp16 ? half_base : 0);
+						if (src.tmp_reg_index >= half_base || !declared[reg] || (lanes & ~written[reg])) return "undefined FP temporary";
+						args[arg] = temp_name(reg);
 						break;
+					}
 					case RSX_FP_REGISTER_TYPE_INPUT:
 					{
 						const u32 attr = dst.src_attr_reg_num;
@@ -363,8 +536,19 @@ namespace mtl::shader
 				}
 				auto value = expression(op->fragment, args, dst.tex_num, texture);
 				if (dst.saturate) value = "saturate(" + value + ")";
-				if (half) value = "float4(half4(" + value + "))";
-				write(dst.dest_reg, dst.write_mask, value);
+				if (dst.fp16) value = "float4(half4(" + value + "))";
+				if (!dst.no_dest)
+				{
+					if (predicate != "true")
+					{
+						if (dst.write_mask & ~written[dest]) return "undefined predicated FP destination";
+						value = "select(" + temp_name(dest) + ", " + value + ", " + predicate + ")";
+					}
+					invalidate_aliases(dest, dst.write_mask);
+					write(dest, dst.write_mask, value);
+					value = temp_name(dest);
+				}
+				if (dst.set_cond) write(cc_base + first.cond_mod_reg_index, dst.write_mask, value);
 				return {};
 			}
 
@@ -426,10 +610,16 @@ namespace mtl::shader
 				{
 					if (!parameters.empty()) parameters += ", ";
 					parameters += "constant float4x4& viewport [[buffer(" + to_string(bindings::viewport_buffer) + ")]]";
-					return code + "vertex Varyings rsx_vertex(" + parameters + ")\n{\n    Varyings result;\n" + init + body +
+					return code + "vertex Varyings rsx_vertex(" + parameters + ")\n{\n    Varyings result;\n" + init + declarations + body +
 						"    result.position = result.position * viewport;\n    return result;\n}\n";
 				}
-				return code + "struct Colors { float4 color [[color(0)]]; };\nfragment Colors rsx_fragment(" + parameters + ")\n{\n" + body + "    return Colors{r0};\n}\n";
+				return code + "struct Colors { float4 color [[color(0)]]; };\nfragment Colors rsx_fragment(" + parameters + ")\n{\n" + declarations + body +
+					(kill ? "    if (killed) discard_fragment();\n" : "") + "    return Colors{" + temp_name(export_reg(config)) + "};\n}\n";
+			}
+
+			static u32 export_reg(const state& config)
+			{
+				return config.fragment_control & CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS ? 0 : half_base;
 			}
 		};
 	}
@@ -438,7 +628,7 @@ namespace mtl::shader
 	{
 		if (m_code.empty()) return {{}, {}, "truncated or unterminated program"};
 		const bool vertex = type() == stage::vertex;
-		if (!vertex && (m_state.fragment_control & ~CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS))
+		if (!vertex && (m_state.fragment_control & ~(CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS | RSX_SHADER_CONTROL_USES_KIL)))
 			return {{}, {}, "unsupported fragment control"};
 
 		emitter output;
@@ -448,7 +638,8 @@ namespace mtl::shader
 			if (!error.empty()) return {{}, {}, error + " at byte " + std::to_string(inst.offset)};
 		}
 		if (vertex && output.position != 15) return {{}, {}, "incomplete position"};
-		if (!vertex && output.written[0] != 15) return {{}, {}, "incomplete color 0"};
+		if (!output.branches.empty()) return {{}, {}, "FP branch beyond END"};
+		if (!vertex && output.written[emitter::export_reg(m_state)] != 15) return {{}, {}, "incomplete color 0"};
 		output.layout.fragment_outputs = vertex ? 0 : 1;
 		return {output.source(m_state), std::move(output.layout), {}};
 	}

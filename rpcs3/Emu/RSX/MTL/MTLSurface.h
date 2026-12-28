@@ -1,6 +1,6 @@
 #pragma once
 
-#include "MTLScanout.h"
+#include "MTLMemory.h"
 #include "Emu/RSX/Core/RSXDrawState.h"
 #include "Emu/RSX/Core/RSXFrameBuffer.h"
 
@@ -41,12 +41,27 @@ namespace mtl
 		}
 	}
 
+	constexpr u32 sample_count(rsx::surface_antialiasing mode)
+	{
+		using enum rsx::surface_antialiasing;
+		switch (mode)
+		{
+		case center_1_sample: return 1;
+		case diagonal_centered_2_samples: return 2;
+		case square_centered_4_samples:
+		case square_rotated_4_samples: return 4;
+		default: return 0;
+		}
+	}
+
 	struct surface_key
 	{
 		u32 address = 0, pitch = 0;
 		u16 width = 0, height = 0;
 		rsx::surface_color_format color{};
 		rsx::surface_depth_format2 depth{};
+		rsx::surface_antialiasing aa = rsx::surface_antialiasing::center_1_sample;
+		u32 io = memory::local;
 
 		bool operator==(const surface_key&) const = default;
 
@@ -58,19 +73,32 @@ namespace mtl
 		}
 
 		constexpr u32 guest_bpp() const { return format() == pixel_format::depth32 ? 2 : 4; }
-		constexpr u64 end() const { return height ? u64{address} + u64{pitch} * (height - 1) + width * guest_bpp() : address; }
-		constexpr usz texture_bytes() const { return usz{width} * height * (format() == pixel_format::depth32_stencil8 ? 8 : 4); }
+		constexpr u32 samples() const { return sample_count(aa); }
+		constexpr u32 columns() const { return width * (samples() > 1 ? 2u : 1u); }
+		constexpr u32 rows() const { return height * (samples() == 4 ? 2u : 1u); }
+		constexpr u64 end() const { return height ? u64{address} + u64{pitch} * (rows() - 1) + columns() * guest_bpp() : address; }
+		constexpr usz texture_bytes() const { return usz{width} * height * samples() * (format() == pixel_format::depth32_stencil8 ? 8 : 4); }
+
+		constexpr surface_key expanded() const
+		{
+			auto result = *this;
+			result.width = static_cast<u16>(columns());
+			result.height = static_cast<u16>(rows());
+			result.aa = rsx::surface_antialiasing::center_1_sample;
+			return result;
+		}
 
 		constexpr bool valid(u32 local_size) const
 		{
-			return format() != pixel_format::invalid && width && height && width <= scanout::max_dimension && height <= scanout::max_dimension &&
-				pitch >= width * guest_bpp() && pitch <= scanout::max_dimension * 4 && !(address % guest_bpp()) && !(pitch % guest_bpp()) &&
-				address >= rsx::constants::local_mem_base && local_size <= scanout::max_local_bytes && end() <= u64{rsx::constants::local_mem_base} + local_size;
+			return format() != pixel_format::invalid && samples() && width && height && columns() <= scanout::max_dimension && rows() <= scanout::max_dimension &&
+				pitch >= columns() * guest_bpp() && pitch <= scanout::max_dimension * 4 && !(address % guest_bpp()) && !(pitch % guest_bpp()) &&
+				(io == memory::local || (samples() == 1 && color != rsx::surface_color_format{} && end() - address <= scanout::max_snapshot_bytes)) &&
+				memory::valid_range(address, end(), io, local_size);
 		}
 
 		constexpr bool matches(u32 base, const scanout::layout& image) const
 		{
-			return image.bytes && base == address && pitch == image.pitch && width == image.width && height == image.height &&
+			return io == memory::local && image.bytes && base == address && pitch == image.pitch && columns() == image.width && rows() == image.height &&
 				((format() == pixel_format::bgra8 && image.color == scanout::format::xrgb) ||
 				 (format() == pixel_format::rgba8 && image.color == scanout::format::xbgr));
 		}
@@ -97,17 +125,18 @@ namespace mtl
 		for (usz index = 0; index < layout.color_addresses.size(); ++index)
 		{
 			if ((static_cast<u8>(layout.target) & (1u << index)) && layout.color_addresses[index])
-				result[index] = {layout.color_addresses[index], layout.actual_color_pitch[index], layout.width, layout.height, layout.color_format};
+				result[index] = {layout.color_addresses[index], layout.actual_color_pitch[index], layout.width, layout.height, layout.color_format, {}, layout.aa_mode};
 		}
 		if (layout.zeta_address)
-			result.back() = {layout.zeta_address, layout.actual_zeta_pitch, layout.width, layout.height, {}, layout.depth_format};
+			result.back() = {layout.zeta_address, layout.actual_zeta_pitch, layout.width, layout.height, {}, layout.depth_format, layout.aa_mode};
 		return result;
 	}
 
 	constexpr bool can_bind(const rsx::framebuffer_layout& layout, const framebuffer& keys, usz index, u32 local_size)
 	{
 		const auto& key = keys[index];
-		return layout.aa_mode == rsx::surface_antialiasing::center_1_sample && layout.raster_type == rsx::surface_raster_type::linear &&
+		return layout.aa_mode == key.aa && layout.raster_type == rsx::surface_raster_type::linear &&
+			(key.samples() == 1 || (layout.aa_factors[0] == 2 && layout.aa_factors[1] == key.samples() / 2)) &&
 			key.valid(local_size) && std::none_of(keys.begin(), keys.end(), [&](const auto& other)
 			{
 				return &other != &key && other.address && key.address < other.end() && other.address < key.end();
@@ -164,6 +193,7 @@ namespace mtl
 		u32 mask = clear_mask(key, clear);
 		if (!mask)
 			return clear_plan{0, previous};
+		if (!full && key.samples() != 1) return std::nullopt;
 		if (!full && (mask & ~previous.defined))
 			return std::nullopt;
 
@@ -261,6 +291,12 @@ namespace mtl
 			});
 		}
 
+		template <typename Match>
+		bool any(Match match) const
+		{
+			return std::any_of(m_entries.begin(), m_entries.end(), [&](const entry& item) { return match(item.key); });
+		}
+
 		void invalidate(u32 start, u64 end, const Key* keep = nullptr)
 		{
 			if (start >= end)
@@ -276,8 +312,13 @@ namespace mtl
 
 		void invalidate_blit(const rsx::blit_dst_info& dst)
 		{
-			if (dst.rsx_address < rsx::constants::local_mem_base || !dst.clip_height || !dst.clip_width)
+			if (!dst.clip_height || !dst.clip_width)
 				return;
+			if (dst.rsx_address < rsx::constants::local_mem_base)
+			{
+				invalidate(0, rsx::constants::local_mem_base);
+				return;
+			}
 			if (dst.swizzled)
 			{
 				invalidate(rsx::constants::local_mem_base, 1ull << 32);
@@ -335,6 +376,7 @@ namespace mtl
 		depth_key depth_stencil;
 		rsx::cull_face cull;
 		rsx::front_face winding;
+		u32 samples = 1;
 
 		auto operator<=>(const pipeline_key&) const = default;
 	};
@@ -344,7 +386,8 @@ namespace mtl
 	{
 		if (!vertex.resource || !fragment.resource || !vertex.layout.vertex_inputs || vertex.layout.fragment_outputs ||
 			(fragment.layout.varyings & ~vertex.layout.varyings) || vertex.layout.texture_samplers || fragment.layout.texture_samplers != uploaded ||
-			fragment.layout.fragment_outputs != 1 || !bound[0].address)
+			fragment.layout.fragment_outputs != 1 || !bound[0].address || !bound[0].samples() ||
+			(bound.back().address && bound.back().aa != bound[0].aa))
 			return std::nullopt;
 
 		pipeline_key key{};
@@ -353,6 +396,7 @@ namespace mtl
 		key.vertex_inputs = vertex.layout.vertex_inputs;
 		key.colors[0] = bound[0].format();
 		key.depth = bound.back().format();
+		key.samples = bound[0].samples();
 		return key;
 	}
 }

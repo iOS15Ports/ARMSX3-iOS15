@@ -13,7 +13,7 @@ namespace mtl::transfer
 
 	constexpr bool color_surface(const surface_key& key, u32 local_size)
 	{
-		return key.valid(local_size) && (key.format() == pixel_format::bgra8 || key.format() == pixel_format::rgba8) &&
+		return key.samples() == 1 && key.valid(local_size) && (key.format() == pixel_format::bgra8 || key.format() == pixel_format::rgba8) &&
 			u64{staging_pitch(key)} * key.height <= scanout::max_snapshot_bytes;
 	}
 
@@ -54,8 +54,10 @@ namespace mtl::transfer
 
 	constexpr std::optional<plan> writeback(const surface_key& key, u32 start, u64 end, u32 local_size)
 	{
-		if (start > key.address || end < key.end() || !color_surface(key, local_size)) return std::nullopt;
-		return plan{key, key, key.width, key.height};
+		if (start > key.address || end < key.end() || !key.valid(local_size)) return std::nullopt;
+		const auto image = key.expanded();
+		if (!color_surface(image, local_size)) return std::nullopt;
+		return plan{image, image, image.width, image.height};
 	}
 
 	constexpr std::optional<plan> blit(const rsx::blit_src_info& src, const rsx::blit_dst_info& dst, u32 local_size)
