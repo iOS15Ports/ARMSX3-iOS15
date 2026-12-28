@@ -29,12 +29,16 @@ namespace mtl::shader
 	struct bindings
 	{
 		static constexpr u32 constant_buffer = 0;
+		static constexpr u32 vertex_buffer = 1;
+		static constexpr u32 viewport_buffer = 2;
 		std::vector<u32> constant_offsets;
 		u16 vertex_inputs = 0;
 		u16 varyings = 0;
 		u16 texture_samplers = 0;
 		u8 fragment_outputs = 0;
 	};
+
+	bool pack_constants(stage type, std::span<const u32> offsets, std::span<const std::byte> source, std::span<u32> output);
 
 	struct translation
 	{
@@ -77,6 +81,7 @@ namespace mtl::shader
 			bindings layout;
 			Resource resource{};
 			std::string error;
+			u64 id;
 		};
 
 		template <typename Compile>
@@ -102,10 +107,11 @@ namespace mtl::shader
 
 			if (m_entries.size() == limit)
 				m_entries.pop_back();
-			return m_entries.emplace_front(entry{std::move(key), std::move(result.layout), std::move(resource), std::move(result.error)});
+			return m_entries.emplace_front(entry{std::move(key), std::move(result.layout), std::move(resource), std::move(result.error), ++m_last_id});
 		}
 
 	private:
 		std::list<entry> m_entries;
+		u64 m_last_id = 0;
 	};
 }

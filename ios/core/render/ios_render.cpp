@@ -62,7 +62,7 @@ namespace armsx3::ios_render
 			}
 			else
 			{
-				ios_render_log.notice("renderer: native Metal selected (clears and scanout, no draws)");
+				ios_render_log.notice("renderer: native Metal selected (limited untextured draws)");
 			}
 			break;
 #endif

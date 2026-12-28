@@ -4,9 +4,26 @@
 #include "util/fnv_hash.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace mtl::shader
 {
+	bool pack_constants(stage type, std::span<const u32> offsets, std::span<const std::byte> source, std::span<u32> output)
+	{
+		if (output.size() != offsets.size() * 4)
+			return false;
+		for (u32 offset : offsets)
+		{
+			if (offset % 16 || u64{offset} + 16 > source.size())
+				return false;
+			std::memcpy(output.data(), source.data() + offset, 16);
+			if (type == stage::fragment)
+				for (auto& word : output.first(4)) word = OPDEST::from_be32(word).HEX;
+			output = output.subspan(4);
+		}
+		return true;
+	}
+
 	program::program(state config, std::span<const u32> words)
 		: m_state(config)
 	{
@@ -345,7 +362,12 @@ namespace mtl::shader
 					parameters += "texture2d<float> tex" + slot + " [[texture(" + slot + ")]], sampler samp" + slot + " [[sampler(" + slot + ")]]";
 				}
 				if (vertex)
-					return code + "vertex Varyings rsx_vertex(" + parameters + ")\n{\n    Varyings result;\n" + init + body + "    return result;\n}\n";
+				{
+					if (!parameters.empty()) parameters += ", ";
+					parameters += "constant float4x4& viewport [[buffer(" + to_string(bindings::viewport_buffer) + ")]]";
+					return code + "vertex Varyings rsx_vertex(" + parameters + ")\n{\n    Varyings result;\n" + init + body +
+						"    result.position = result.position * viewport;\n    return result;\n}\n";
+				}
 				return code + "struct Colors { float4 color [[color(0)]]; };\nfragment Colors rsx_fragment(" + parameters + ")\n{\n" + body + "    return Colors{r0};\n}\n";
 			}
 		};

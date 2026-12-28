@@ -657,6 +657,7 @@ target_sources(rpcs3_emu PRIVATE
 
 if(APPLE)
     target_sources(rpcs3_emu PRIVATE
+        RSX/MTL/MTLDraw.h
         RSX/MTL/MTLGSRender.h
         RSX/MTL/MTLGSRender.mm
         RSX/MTL/MTLScanout.h

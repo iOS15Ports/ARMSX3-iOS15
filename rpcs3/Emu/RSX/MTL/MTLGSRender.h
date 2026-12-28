@@ -17,12 +17,12 @@ public:
 	void on_shutdown() override;
 	rsx::device_status check_device_status() const override;
 	std::unique_ptr<rsx::context_resources> create_context_resources(rsx::context*) override { return std::make_unique<rsx::context_resources>(); }
-	bool can_draw() const override { return false; }
+	bool can_draw() const override;
 	void begin_draw() override;
+	bool end_draw() override;
 	bool on_framebuffer_bound(const rsx::framebuffer_layout& layout) override;
 	bool is_framebuffer_bound() const override;
 	void clear() override;
-	void emit_geometry(u32 sub_index) override;
 	bool present_frame(const rsx::display_flip_info_t& info) override;
 	void on_invalidate_memory_range(rsx::context* ctx, const utils::address_range32& range, rsx::invalidation_cause cause) override;
 	void write_barrier(u32 address, u32 length) override;

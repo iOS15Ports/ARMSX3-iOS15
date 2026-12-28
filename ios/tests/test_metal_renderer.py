@@ -197,6 +197,8 @@ void test_cache()
 	assert(*cache.find(first) == 1);
 	assert(cache.insert(zeta, 3, half));
 	assert(!cache.find(second) && cache.find(first) && cache.find(zeta));
+	assert(cache.overlaps(base + 27, 1) && cache.overlaps(base + 63, 2));
+	assert(!cache.overlaps(base + 28, 36) && !cache.overlaps(base - 8, 8));
 	cache.invalidate(base, first.end(), &first);
 	assert(cache.find(first));
 	for (const auto& changed : {surface_key{base, 12, 3, 2, first.color}, surface_key{base, 16, 2, 2, first.color},
@@ -325,11 +327,193 @@ int main()
 	pipelines[key]++;
 	key.depth = zeta.format();
 	pipelines[key]++;
-	key.blend_state = 1;
+	key.blend.enabled = true;
 	pipelines[key]++;
-	key.depth_stencil_state = 1;
+	key.blend.src_alpha = rsx::blend_factor::one;
 	pipelines[key]++;
-	assert(pipelines.size() == 7);
+	key.depth_stencil.write = true;
+	pipelines[key]++;
+	key.depth_stencil.compare = rsx::comparison_function::less;
+	pipelines[key]++;
+	key.vertex_inputs = 0x81;
+	pipelines[key]++;
+	key.cull = rsx::cull_face::back;
+	pipelines[key]++;
+	key.winding = rsx::front_face::cw;
+	pipelines[key]++;
+	key.color_mask = RSX_GCM_CLEAR_COLOR_RGB_MASK;
+	pipelines[key]++;
+	assert(pipelines.size() == 13 && pipelines[key] == 1);
+}
+"""
+
+
+DRAW_DRIVER = r"""
+#include "MTLDraw.h"
+#include <cassert>
+#include <cstdlib>
+
+namespace utils { u64 _get_main_tid() { return 0; } }
+namespace logs { registerer::registerer(channel&) {} }
+namespace fmt { [[noreturn]] void raw_verify_error(std::source_location, const char8_t*, usz) { std::abort(); } }
+
+using namespace mtl;
+using namespace mtl::draw;
+using enum rsx::primitive_type;
+using enum rsx::vertex_base_type;
+
+static_assert(vertex_size(f, 3) == 12 && vertex_size(f, 4) == 16 && vertex_size(sf, 3) == 6);
+static_assert(vertex_size(s1, 4) == 8 && vertex_size(s32k, 1) == 2 && vertex_size(ub, 3) == 3);
+static_assert(vertex_size(ub256, 4) == 4 && !vertex_size(ub256, 3) && !vertex_size(cmp, 1));
+static_assert(!vertex_size(f, 0) && !vertex_size(f, 5) && !vertex_size(static_cast<rsx::vertex_base_type>(9), 2));
+static_assert(element_count(triangles, 6) == 6 && element_count(triangle_strip, 4) == 4);
+static_assert(element_count(triangle_fan, 5) == 9 && element_count(quads, 8) == 12);
+static_assert(!element_count(triangles, 4) && !element_count(triangle_fan, 2) && !element_count(quads, 6));
+static_assert(!element_count(polygon, 4) && !element_count(lines, 6) && !element_count(triangle_strip, max_elements + 1));
+constexpr auto region = local_stream(100, 8, {3, 3}, 16, 12);
+static_assert(region.address == rsx::constants::local_mem_base + 56 && region.bytes == 44);
+static_assert(!local_stream(99, 8, {3, 3}, 16, 12).bytes);
+static_assert(local_stream(100, 88, {100, 12}, 0, 12).bytes == 12);
+static_assert(!local_stream(100, 0, {0, 1}, 2, 4).bytes && !local_stream(100, 0, {0, 0}, 4, 4).bytes);
+static_assert(!local_stream(100, ~0u, {1, 2}, 4, 4).bytes && !local_stream(100, 0, {0x40000000, 1}, 4, 4).bytes);
+static_assert(!local_stream(~0u, 0, {0, 1}, 4, 4).bytes && !local_stream(100, 0, {0, max_elements + 1}, 0, 4).bytes);
+
+void test_indices()
+{
+	std::array<u32, 12> indices{};
+	auto vertices = make_indices(quads, {7, 8}, {}, 0, 9, indices);
+	assert(vertices.first == 7 && vertices.count == 8);
+	assert((indices == std::array<u32, 12>{0,1,2,2,3,0,4,5,6,6,7,4}));
+	const u8 fan[] = {1,5, 1,7, 1,2, 1,3, 1,5};
+	std::array<u32, 9> expanded{};
+	vertices = make_indices(triangle_fan, {17, 5}, fan, 2, 4, expanded);
+	assert(vertices.first == 262 && vertices.count == 6);
+	assert((expanded == std::array<u32, 9>{3,5,0,3,0,1,3,1,3}));
+	assert(!make_indices(triangle_fan, {0, 5}, {fan, 9}, 2, 0, expanded).count);
+	assert(!make_indices(triangle_fan, {0, 5}, fan, 2, 0, indices).count);
+	assert(!make_indices(triangle_fan, {0, 5}, fan, 1, 0, expanded).count);
+	u8 big[] = {0,1,2,0, 0,1,2,2, 0,1,2,1};
+	std::array<u32, 3> list{};
+	vertices = make_indices(triangles, {0, 3}, big, 4, 0xfffff, list);
+	assert(vertices.first == 0x101ff && vertices.count == 3 && (list == std::array<u32, 3>{0,2,1}));
+	vertices = make_indices(triangle_strip, {0, 3}, big, 4, 0, list);
+	assert(vertices.first == 0x10200 && vertices.count == 3 && (list == std::array<u32, 3>{0,2,1}));
+	assert(!make_indices(triangles, {0, 3}, big, 4, 0xfffff - 0x10200, list).count);
+	big[4] = 1;
+	assert(!make_indices(triangles, {0, 3}, big, 4, 0, list).count);
+	const u8 sparse[] = {0,0, 0x80,0, 0,1};
+	assert(!make_indices(triangle_strip, {0, 3}, sparse, 2, 0, list).count);
+}
+
+void test_attributes()
+{
+	const u8 positions[] = {0x3f,0x80,0,0, 0xc0,0,0,0, 99,99,99,99, 0x40,0x40,0,0, 0x3f,0,0,0};
+	const u8 colors[] = {255, 127, 0, 64};
+	std::array<attribute, 4> packed{};
+	assert(unpack_stream(f, 2, 12, positions, packed, 2, 0));
+	assert(unpack_stream(ub, 4, 0, colors, packed, 2, 1));
+	assert((packed[0] == attribute{1,-2,0,1}) && (packed[2] == attribute{3,.5f,0,1}));
+	assert((packed[1] == attribute{1,127.f / 255,0,64.f / 255}) && packed[1] == packed[3]);
+	assert(!unpack_stream(f, 2, 12, {positions, 19}, packed, 2, 0));
+	assert(!unpack_stream(f, 2, 4, positions, packed, 2, 0));
+	assert(!unpack_stream(f, 2, 12, positions, packed, 2, 2));
+	assert(!unpack_stream(ub, 0, 0, colors, packed, 0, 0));
+	assert(!unpack_stream(cmp, 1, 0, colors, packed, 1, 0));
+	const u8 halves[] = {0x3c,0, 0xc0,0, 0x38,0};
+	assert(unpack_stream(sf, 3, 0, halves, packed, 1, 0) && (packed[3] == attribute{1,-2,.5f,1}));
+	const u8 shorts[] = {0x80,0, 0x7f,0xff};
+	assert(unpack_stream(s1, 2, 0, shorts, packed, 1, 0) && (packed[1] == attribute{-1,1,0.5f / 32767.5f,1}));
+	assert(unpack_stream(s32k, 2, 0, shorts, packed, 1, 0) && (packed[2] == attribute{-32768,32767,0,1}));
+	assert(unpack_stream(ub256, 4, 0, colors, packed, 1, 0) && (packed[0] == attribute{255,127,0,64}));
+}
+
+void test_register_gate()
+{
+	rsx::rsx_state regs;
+	auto& raw = regs.registers;
+	raw[NV4097_SET_FRONT_POLYGON_MODE] = raw[NV4097_SET_BACK_POLYGON_MODE] = CELL_GCM_POLYGON_MODE_FILL;
+	raw[NV4097_SET_SURFACE_FORMAT] = CELL_GCM_SURFACE_A8R8G8B8;
+	raw[NV4097_SET_ZMIN_MAX_CONTROL] = 1;
+	raw[NV4097_SET_CLIP_MAX] = 0x3f800000;
+	raw[NV4097_SET_ANTI_ALIASING_CONTROL] = 0xffff0000;
+	raw[NV4097_SET_FRONT_FACE] = CELL_GCM_CCW;
+	raw[NV4097_SET_ALPHA_FUNC] = CELL_GCM_ALWAYS;
+	raw[NV4097_SET_COLOR_MASK] = 0x1010101;
+	raw[NV4097_SET_SHADE_MODE] = CELL_GCM_SMOOTH;
+	pipeline_key key{};
+	assert(configure_state(regs, key) && key.winding == rsx::front_face::ccw && key.color_mask == 0xf0);
+	for (u32 reg : {NV4097_SET_DITHER_ENABLE, NV4097_SET_STENCIL_TEST_ENABLE, NV4097_SET_DEPTH_BOUNDS_TEST_ENABLE,
+		NV4097_SET_ALPHA_TEST_ENABLE, NV4097_SET_LOGIC_OP_ENABLE, NV4097_SET_POLY_OFFSET_FILL_ENABLE, NV4097_SET_DEPTH_TEST_ENABLE})
+	{
+		raw[reg] = 1;
+		assert(!configure_state(regs, key));
+		raw[reg] = 0;
+	}
+	for (u32 reg : {NV4097_SET_FRONT_FACE, NV4097_SET_ALPHA_FUNC, NV4097_SET_CLIP_MAX, NV4097_SET_COLOR_MASK,
+		NV4097_SET_BACK_POLYGON_MODE, NV4097_SET_ZMIN_MAX_CONTROL, NV4097_SET_SHADE_MODE, NV4097_SET_ANTI_ALIASING_CONTROL})
+	{
+		const auto saved = std::exchange(raw[reg], ~0u);
+		assert(!configure_state(regs, key));
+		raw[reg] = saved;
+	}
+	key = {};
+	key.depth = pixel_format::depth32_stencil8;
+	raw[NV4097_SET_CULL_FACE_ENABLE] = raw[NV4097_SET_DEPTH_TEST_ENABLE] = raw[NV4097_SET_DEPTH_MASK] = 1;
+	raw[NV4097_SET_CULL_FACE] = CELL_GCM_BACK;
+	raw[NV4097_SET_DEPTH_FUNC] = CELL_GCM_LEQUAL;
+	raw[NV4097_SET_COLOR_MASK] = 0x10001;
+	raw[NV4097_SET_BLEND_ENABLE] = 1;
+	raw[NV4097_SET_BLEND_EQUATION] = 0x80068006;
+	raw[NV4097_SET_BLEND_FUNC_SFACTOR] = 0x00010302;
+	raw[NV4097_SET_BLEND_FUNC_DFACTOR] = 0x03030303;
+	assert(configure_state(regs, key) && key.color_mask == 0x50 && key.cull == rsx::cull_face::back);
+	assert(key.depth_stencil.write && key.depth_stencil.compare == rsx::comparison_function::less_or_equal && key.blend.enabled);
+	raw[NV4097_SET_CULL_FACE] = CELL_GCM_FRONT_AND_BACK;
+	assert(!configure_state(regs, key));
+	raw[NV4097_SET_CULL_FACE] = CELL_GCM_FRONT;
+	raw[NV4097_SET_DEPTH_FUNC] = ~0u;
+	assert(!configure_state(regs, key));
+}
+
+void test_state()
+{
+	assert(decode_blend(0, ~0u, ~0u, ~0u) == blend_key{});
+	const auto alpha = decode_blend(1, 0x80068006, 0x00010302, 0x03030303);
+	assert(alpha && alpha->enabled && alpha->src_rgb == rsx::blend_factor::src_alpha && alpha->src_alpha == rsx::blend_factor::one);
+	assert(!decode_blend(2, 0x80068006, 0, 0) && !decode_blend(1, 0x8006800a, 0, 0));
+	assert(!decode_blend(1, 0x80068006, 0x03040001, 0) && !decode_blend(1, 0x80068006, 0, ~0u));
+	pipeline_key key{};
+	key.color_mask = RSX_GCM_CLEAR_RED_BIT;
+	surface_contents color{}, depth{};
+	assert(!can_load(key, color, nullptr));
+	color.uniform = color.defined = RSX_GCM_CLEAR_COLOR_RGB_MASK;
+	assert(can_load(key, color, nullptr));
+	key.color_mask |= RSX_GCM_CLEAR_ALPHA_BIT;
+	assert(!can_load(key, color, nullptr));
+	color.uniform = color.defined = RSX_GCM_CLEAR_COLOR_RGBA_MASK;
+	key.depth = pixel_format::depth32_stencil8;
+	assert(!can_load(key, color, nullptr) && !can_load(key, color, &depth));
+	depth.uniform = depth.defined = RSX_GCM_CLEAR_DEPTH_STENCIL_MASK;
+	assert(can_load(key, color, &depth));
+	mark_written(key, color, &depth);
+	assert(color.defined == 0xf0 && color.uniform == 0x60 && depth.uniform == 3);
+	key.depth_stencil.write = true;
+	mark_written(key, color, &depth);
+	assert(depth.uniform == RSX_GCM_CLEAR_STENCIL_BIT && depth.defined == 3);
+	rsx::clear_state clear{};
+	clear.color_mask = RSX_GCM_CLEAR_GREEN_BIT;
+	const surface_key target{rsx::constants::local_mem_base, 16, 4, 1, rsx::surface_color_format::a8r8g8b8};
+	assert(!plan_clear(target, clear, true, color));
+	clear.color_mask = RSX_GCM_CLEAR_COLOR_RGBA_MASK;
+	assert(plan_clear(target, clear, true, color)->contents.uniform == 0xf0);
+}
+
+int main()
+{
+	test_indices();
+	test_attributes();
+	test_register_gate();
+	test_state();
 }
 """
 
@@ -378,6 +562,27 @@ void rejected(state config, const words& code)
 	assert(!result.layout.fragment_outputs && !result.layout.texture_samplers && result.layout.constant_offsets.empty());
 }
 
+void test_color_triangle()
+{
+	auto positions = vertex(RSX_VEC_OPCODE_MOV);
+	positions[3] &= ~1u;
+	append(positions, vertex(RSX_VEC_OPCODE_MOV, 1, 3));
+	const auto colors = fragment(RSX_FP_OPCODE_MOV, 1);
+	function_cache<int> cache;
+	const auto compile = [](stage type, const std::string& source, std::string&)
+	{
+		assert(source.find(type == stage::vertex ? "result.v1 = attrs.a3;" : "r0 = saturate(values.v1);") != std::string::npos);
+		return 1;
+	};
+	const auto& vs = cache.get({{stage::vertex, CELL_GCM_ATTRIB_OUTPUT_MASK_FRONTDIFFUSE}, positions}, compile);
+	const auto& fs = cache.get({{stage::fragment, 0, CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS}, colors}, compile);
+	mtl::framebuffer bound{};
+	bound[0] = {rsx::constants::local_mem_base, 256, 64, 64, rsx::surface_color_format::a8r8g8b8};
+	const auto pair = mtl::prepare_pipeline(vs, fs, bound);
+	assert(pair && pair->vertex_inputs == 9 && vs.layout.varyings == 2 && fs.layout.varyings == 2);
+	assert(!fs.layout.texture_samplers && vs.layout.constant_offsets.empty() && fs.layout.constant_offsets.empty());
+}
+
 void test_pair()
 {
 	auto positions = vertex(RSX_VEC_OPCODE_MOV);
@@ -404,12 +609,13 @@ struct Varyings {
     float4 position [[position]];
     float4 v4 [[user(v4)]];
 };
-vertex Varyings rsx_vertex(Attributes attrs [[stage_in]])
+vertex Varyings rsx_vertex(Attributes attrs [[stage_in]], constant float4x4& viewport [[buffer(2)]])
 {
     Varyings result;
     result.v4 = float4(0.0f, 0.0f, 0.0f, 1.0f);
     result.position = attrs.a0;
     result.v4 = attrs.a8;
+    result.position = result.position * viewport;
     return result;
 }
 )msl");
@@ -458,15 +664,28 @@ fragment Colors rsx_fragment(Varyings values [[stage_in]], constant float4* cons
 	mtl::framebuffer bound{};
 	assert(!mtl::prepare_pipeline(vs, fs, bound));
 	bound[0] = {rsx::constants::local_mem_base, 16, 4, 1, rsx::surface_color_format::a8r8g8b8};
-	const auto pair = mtl::prepare_pipeline(vs, fs, bound);
-	assert(pair && pair->vertex_shader == vertex_key.hash() && pair->fragment_shader == fragment_key.hash());
+	assert(!mtl::prepare_pipeline(vs, fs, bound));
+	const auto& plain = cache.get({fp, fragment(RSX_FP_OPCODE_MOV)}, [](stage, const std::string&, std::string&) { return 1; });
+	const auto pair = mtl::prepare_pipeline(vs, plain, bound);
+	assert(pair && pair->vertex_shader == vs.id && pair->fragment_shader == plain.id && plain.id != fs.id);
+	assert(pair->vertex_inputs == 0x101 && bindings::vertex_buffer == 1 && bindings::viewport_buffer == 2);
 	assert(pair->colors[0] == mtl::pixel_format::bgra8 && pair->depth == mtl::pixel_format::invalid);
-	assert(!mtl::prepare_pipeline(fs, fs, bound));
-	auto mismatch = fs;
+	assert(!mtl::prepare_pipeline(fs, plain, bound));
+	auto mismatch = plain;
 	mismatch.layout.varyings |= 2;
 	assert(!mtl::prepare_pipeline(vs, mismatch, bound));
 	const auto& bad = cache.get({fp, fragment(RSX_FP_OPCODE_KIL)}, compile);
 	assert(!bad.resource && !bad.error.empty() && calls == 2 && !mtl::prepare_pipeline(vs, bad, bound));
+	std::array<u32, 4> packed{};
+	assert(pack_constants(stage::fragment, fs.layout.constant_offsets, std::as_bytes(std::span(sample)), packed));
+	assert((packed == std::array<u32, 4>{0xffffffff, 0x00003f80, 0, guest(1234)}));
+	assert(!pack_constants(stage::fragment, fs.layout.constant_offsets, std::as_bytes(std::span(sample).first(11)), packed));
+	const words constants{1,2,3,4,5,6,7,8};
+	std::array<u32, 8> rows{};
+	assert(pack_constants(stage::vertex, words{16,0}, std::as_bytes(std::span(constants)), rows));
+	assert((rows == std::array<u32, 8>{5,6,7,8,1,2,3,4}));
+	assert(!pack_constants(stage::vertex, words{1,0}, std::as_bytes(std::span(constants)), rows));
+	assert(!pack_constants(stage::vertex, words{0}, std::as_bytes(std::span(constants)), rows));
 }
 
 void test_instructions()
@@ -582,6 +801,7 @@ void test_eviction()
 
 int main()
 {
+	test_color_triangle();
 	test_pair();
 	test_instructions();
 	test_rejection();
@@ -591,13 +811,12 @@ int main()
 
 
 class MetalLogic(unittest.TestCase):
-    def run_driver(self, source, *sources):
+    def run_driver(self, source, *sources, standard="c++20"):
         compiler = shutil.which("c++")
         if not compiler:
             self.skipTest("no host C++ compiler")
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "metal_logic"
-            standard = "gnu++20" if sources else "c++20"
             args = [compiler, f"-std={standard}", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(EMU / "RSX/MTL"),
                     "-isystem", str(EMU.parent), "-isystem", str(EMU.parents[1]), *sources, "-x", "c++", "-", "-o", str(binary)]
             built = subprocess.run(args, input=source, capture_output=True, text=True, timeout=60)
@@ -611,8 +830,11 @@ class MetalLogic(unittest.TestCase):
     def test_surface_binding_cache_and_clear_masks(self):
         self.run_driver(SURFACE_DRIVER)
 
+    def test_geometry_upload_and_draw_state(self):
+        self.run_driver(DRAW_DRIVER, standard="gnu++20")
+
     def test_shader_translation_bindings_and_cache(self):
-        self.run_driver(SHADER_DRIVER, str(EMU / "RSX/MTL/MTLShader.cpp"))
+        self.run_driver(SHADER_DRIVER, str(EMU / "RSX/MTL/MTLShader.cpp"), standard="gnu++20")
 
 
 class RendererSelection(unittest.TestCase):

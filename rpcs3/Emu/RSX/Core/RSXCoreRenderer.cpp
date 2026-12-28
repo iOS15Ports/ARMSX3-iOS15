@@ -420,7 +420,10 @@ namespace rsx
 		else
 		{
 			decode_draw_state();
-			resolve_programs();
+			if (!RSX(m_ctx)->get_backend_config().resolves_own_programs)
+			{
+				resolve_programs();
+			}
 			resolve_pipeline_state();
 
 			const auto renderer = RSX(m_ctx)->renderer();

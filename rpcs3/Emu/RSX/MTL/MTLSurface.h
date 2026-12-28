@@ -247,6 +247,14 @@ namespace mtl
 			return find_if([&](const surface_key& candidate) { return candidate == key; });
 		}
 
+		bool overlaps(u32 address, u32 bytes) const
+		{
+			return std::any_of(m_entries.begin(), m_entries.end(), [&](const entry& item)
+			{
+				return address < item.key.end() && item.key.address < u64{address} + bytes;
+			});
+		}
+
 		void invalidate(u32 start, u64 end, const surface_key* keep = nullptr)
 		{
 			if (start >= end)
@@ -291,12 +299,33 @@ namespace mtl
 		}
 	};
 
+	struct depth_key
+	{
+		rsx::comparison_function compare = rsx::comparison_function::always;
+		bool write = false;
+
+		auto operator<=>(const depth_key&) const = default;
+	};
+
+	struct blend_key
+	{
+		bool enabled = false;
+		rsx::blend_factor src_rgb{}, dst_rgb{}, src_alpha{}, dst_alpha{};
+
+		auto operator<=>(const blend_key&) const = default;
+	};
+
 	struct pipeline_key
 	{
 		u64 vertex_shader, fragment_shader;
+		u16 vertex_inputs;
 		std::array<pixel_format, rsx::limits::color_buffers_count> colors;
 		pixel_format depth;
-		u32 blend_state, depth_stencil_state;
+		u32 color_mask;
+		blend_key blend;
+		depth_key depth_stencil;
+		rsx::cull_face cull;
+		rsx::front_face winding;
 
 		auto operator<=>(const pipeline_key&) const = default;
 	};
@@ -304,13 +333,15 @@ namespace mtl
 	template <typename Shader>
 	std::optional<pipeline_key> prepare_pipeline(const Shader& vertex, const Shader& fragment, const framebuffer& bound)
 	{
-		if (!vertex.resource || !fragment.resource || vertex.layout.fragment_outputs || (fragment.layout.varyings & ~vertex.layout.varyings) ||
+		if (!vertex.resource || !fragment.resource || !vertex.layout.vertex_inputs || vertex.layout.fragment_outputs ||
+			(fragment.layout.varyings & ~vertex.layout.varyings) || fragment.layout.texture_samplers ||
 			fragment.layout.fragment_outputs != 1 || !bound[0].address)
 			return std::nullopt;
 
 		pipeline_key key{};
-		key.vertex_shader = vertex.key.hash();
-		key.fragment_shader = fragment.key.hash();
+		key.vertex_shader = vertex.id;
+		key.fragment_shader = fragment.id;
+		key.vertex_inputs = vertex.layout.vertex_inputs;
 		key.colors[0] = bound[0].format();
 		key.depth = bound.back().format();
 		return key;
