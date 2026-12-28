@@ -67,14 +67,24 @@ runs:
         fail-on-cache-miss: ${{ inputs.build != 'true' }}
 
     # The compile cache lets a build that hits the step timeout carry on from where it stopped.
+    # ISO-week key instead of github.run_id: per-run keys accumulated a
+    # fresh ~0.24GB copy per build. restore-keys falls back to the
+    # newest older week, then to the legacy per-run keys.
+    - name: Compute the cache week
+      id: cache-week
+      shell: bash
+      run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+
     - name: Restore the LLVM compile cache
       if: inputs.build == 'true' && steps.llvm.outputs.cache-hit != 'true'
       id: llvm-ccache
       uses: actions/cache/restore@v4
       with:
         path: .ccache-llvm
-        key: ccache-ios-llvm-${{ github.run_id }}
-        restore-keys: ccache-ios-llvm-
+        key: ccache-ios-llvm-v2-${{ runner.arch }}-${{ steps.cache-week.outputs.week }}
+        restore-keys: |
+          ccache-ios-llvm-v2-${{ runner.arch }}-
+          ccache-ios-llvm-
 
     - name: Build LLVM
       id: build-llvm
@@ -89,7 +99,7 @@ runs:
       run: bash ios/scripts/build-llvm-ios.sh
 
     - name: Save the LLVM compile cache
-      if: always() && inputs.build == 'true' && steps.llvm.outputs.cache-hit != 'true'
+      if: always() && inputs.build == 'true' && steps.llvm.outputs.cache-hit != 'true' && steps.llvm-ccache.outputs.cache-hit != 'true'
       continue-on-error: true
       uses: actions/cache/save@v4
       with:

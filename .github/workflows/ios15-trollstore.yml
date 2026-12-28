@@ -95,13 +95,24 @@ jobs:
         uses: ./.github/actions/ios-deps
         with:
           build: 'true'
+      # Incremental caches use an ISO-week key, not github.sha/run_id: a
+      # per-commit key saved a fresh full copy every build and the repo
+      # cache passed the 10GB cap (46 swiftcas + 26 ccache copies).
+      # restore-keys falls back to the newest older week, then to the
+      # legacy per-commit keys for the transition. Within a week the
+      # exact hit means no re-save, so the cache is at most a week stale.
+      - name: Compute the cache week
+        id: cache-week
+        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
       - name: Restore ccache
         id: ccache
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-ios15-core-v2-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: ccache-ios15-core-v2-${{ runner.arch }}-
+          key: ccache-ios15-core-v3-${{ runner.arch }}-${{ steps.cache-week.outputs.week }}
+          restore-keys: |
+            ccache-ios15-core-v3-${{ runner.arch }}-
+            ccache-ios15-core-v2-${{ runner.arch }}-
       - name: Configure the core
         run: bash ios/configure.sh ios-llvm
       - name: Build the core
@@ -111,7 +122,7 @@ jobs:
           bash ios/scripts/collect-ios-archives.sh ios-llvm
           ccache -sv >> "$GITHUB_STEP_SUMMARY" || true
       - name: Save ccache
-        if: always()
+        if: always() && steps.ccache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -122,8 +133,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/.build-cache/xcode-cas
-          key: swiftcas-v1-${{ runner.arch }}-${{ steps.tools.outputs.xcode_build }}-${{ github.sha }}
+          key: swiftcas-v2-${{ runner.arch }}-${{ steps.tools.outputs.xcode_build }}-${{ steps.cache-week.outputs.week }}
           restore-keys: |
+            swiftcas-v2-${{ runner.arch }}-${{ steps.tools.outputs.xcode_build }}-
             swiftcas-v1-${{ runner.arch }}-${{ steps.tools.outputs.xcode_build }}-
       - name: Build the unsigned IPA
         env:
@@ -137,7 +149,7 @@ jobs:
           grep -iE "compilation cache|cache hit|cache miss" ios/build/ipa/xcodebuild-Release.log | head -20 >> "$GITHUB_STEP_SUMMARY" || true
           du -sh .build-cache/xcode-cas 2>/dev/null | tee -a "$GITHUB_STEP_SUMMARY" || true
       - name: Save Xcode compilation cache (CAS)
-        if: always()
+        if: always() && steps.cas.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
