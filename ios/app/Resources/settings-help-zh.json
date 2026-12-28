@@ -141,7 +141,7 @@
   "Video@@Shader Loading Dialog@@Allow custom background": "在着色器加载屏幕上显示背景图像。默认为游戏自带的 PIC1.PNG 美术图。",
   "Video@@Shader Loading Dialog@@Blur effect strength": "设置着色器加载屏幕背景图像的模糊强度，用于提升可读性或改善外观。",
   "Video@@Shader Loading Dialog@@Darkening effect strength": "设置着色器加载屏幕背景图像的变暗程度，用于提升可读性或改善外观。",
-  "Video@@Shader Precision": "设置生成的着色器的精度。低精度在某些硬件上运行速度会快得多，但可能导致轻微的视觉故障或闪烁。",
+  "Video@@Shader Precision": "着色器精度。默认 High（高），保持完整画质，不会降低画面质量。只有你手动改成 Low（低）时才会用半精度换速度，在某些硬件上运行快得多，但可能出现轻微视觉故障或闪烁；改动后着色器需要重新编译。",
   "Video@@Stretch To Display Area": "忽略宽高比，将画面拉伸以填满屏幕。",
   "Video@@Strict Rendering Mode": "严格遵循图形 API 规范。它可以修复罕见的图形缺失和闪烁问题，但可能会使某些游戏变慢；如果不确定，请保持关闭。",
   "Video@@Strict Texture Flushing": "即使不需要也会刷新纹理。已知会导致视觉伪影，但有助于调试某些纹理缓存问题。",

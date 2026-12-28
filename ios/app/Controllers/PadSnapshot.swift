@@ -82,18 +82,13 @@ import Foundation
         return s
     }
 
-    func send(source: SessionRecord.PadSource) {
-        // The façade calls completions on main.
-        let sentMask = mask
-        let count: (Int) -> Void = { status in
-            MainActor.assumeIsolated { SessionRecord.shared.countPad(source: source, status: status, mask: sentMask) }
-        }
+    func send() {
         let s = sticks()
         if player == 0 {
-            Rpcs3Bridge.setPadStateButtons(mask, leftX: s[0], leftY: s[1], rightX: s[2], rightY: s[3], l2: l2, r2: r2, completion: count)
+            Rpcs3Bridge.setPadStateButtons(mask, leftX: s[0], leftY: s[1], rightX: s[2], rightY: s[3], l2: l2, r2: r2, completion: nil)
         } else {
             Rpcs3Bridge.setPlayer(Int(player), padStateButtons: mask, leftX: s[0], leftY: s[1], rightX: s[2], rightY: s[3], l2: l2, r2: r2,
-                                  completion: count)
+                                  completion: nil)
         }
     }
 
@@ -102,7 +97,7 @@ import Foundation
         Rpcs3Bridge.setPlayer(Int(player), connected: connected, completion: nil)
     }
 
-    // On the façade's input queue, so it stays ordered with this port's pad sends; not counted in the session record.
+    // On the façade's input queue, so it stays ordered with this port's pad sends.
     func sendMotion(_ value: Sixaxis) {
         Rpcs3Bridge.setPlayer(Int(player), motionX: value.x, y: value.y, z: value.z, g: value.g, completion: nil)
     }
@@ -115,7 +110,7 @@ import Foundation
     }
 
     // Used when the touch pad hides, so a button held at that moment is not left down in the guest.
-    func reset(source: SessionRecord.PadSource = .touch) {
+    func reset() {
         mask = 0
         lx = Self.centre
         ly = Self.centre
@@ -125,6 +120,6 @@ import Foundation
         r2 = 0
         // No gyro offset outlives the pad it steered.
         gyro = nil
-        send(source: source)
+        send()
     }
 }

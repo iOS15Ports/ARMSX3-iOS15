@@ -332,8 +332,11 @@ private struct CompatOnGeometryChangeModifier<Value: Equatable>: ViewModifier {
             content
                 .background(
                     GeometryReader { proxy in
+                        // Measurement only: a clear colour still hit-tests and would
+                        // swallow every touch over the measured view (the pad).
                         Color.clear.preference(key: CompatGeometryKey<Value>.self,
                                                value: transform(proxy))
+                            .allowsHitTesting(false)
                     }
                 )
                 .onPreferenceChange(CompatGeometryKey<Value>.self) { value in

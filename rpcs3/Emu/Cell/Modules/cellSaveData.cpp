@@ -1258,7 +1258,7 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 		{
 			const SaveDataEntry& entry = ::at32(save_entries, selected);
 			strcpy_trunc(doneGet->dirName, entry.dirName);
-			doneGet->hddFreeSizeKB = 40 * 1024 * 1024 - 256; // Read explanation in cellHddGameCheck
+			doneGet->hddFreeSizeKB = 2 * 1024 * 1024 - 256; // ARMSX3: under 2 GiB so a game multiplying KB by 1024 in signed 32-bit does not overflow negative and report NOSPACE (see cellHddGameCheck for the 40 GiB original)
 			doneGet->excResult     = CELL_OK;
 			std::memset(doneGet->reserved, 0, sizeof(doneGet->reserved));
 
@@ -1619,7 +1619,7 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 			// funcStat is called even if the directory doesn't exist.
 		}
 
-		statGet->hddFreeSizeKB = 40 * 1024 * 1024 - 256; // Read explanation in cellHddGameCheck
+		statGet->hddFreeSizeKB = 2 * 1024 * 1024 - 256; // ARMSX3: under 2 GiB so a game multiplying KB by 1024 in signed 32-bit does not overflow negative and report NOSPACE (see cellHddGameCheck for the 40 GiB original)
 		statGet->isNewData = save_entry.isNew = psf.empty();
 
 		statGet->dir.atime = save_entry.atime = dir_info.atime;
@@ -1758,7 +1758,7 @@ static NEVER_INLINE error_code savedata_op(ppu_thread& ppu, u32 operation, u32 v
 
 		if (const s32 res = result->result; res != CELL_SAVEDATA_CBRESULT_OK_NEXT)
 		{
-			cellSaveData.warning("savedata_op(): funcStat returned result=%d.", res);
+			cellSaveData.warning("savedata_op(): funcStat returned result=%d (operation=%d, dirName='%s', isNewData=%d, hddFreeSizeKB=%d, sizeKB=%d, fileNum=%d, errNeedSizeKB=%d).", res, operation, save_entry.dirName, statGet->isNewData, statGet->hddFreeSizeKB, statGet->sizeKB, statGet->fileNum, result->errNeedSizeKB);
 
 			// Skip and return without error on OK_LAST (NOCONFIRM is not allowed)
 			if (res == CELL_SAVEDATA_CBRESULT_OK_LAST)

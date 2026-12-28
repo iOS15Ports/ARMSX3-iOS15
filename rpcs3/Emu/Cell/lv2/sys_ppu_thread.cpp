@@ -173,6 +173,7 @@ s32 sys_ppu_thread_yield(ppu_thread& ppu)
 	{
 		// Do other work in the meantime
 		lv2_obj::notify_all();
+		ppu.maybe_park_after_yield();
 	}
 
 	// Return 0 on successful context switch, 1 otherwise

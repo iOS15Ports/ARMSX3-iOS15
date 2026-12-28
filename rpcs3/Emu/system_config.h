@@ -19,6 +19,7 @@ struct cfg_root : cfg::node
 
 		cfg::_enum<ppu_decoder_type> ppu_decoder{ this, "PPU Decoder", ppu_decoder_type::llvm };
 		cfg::_int<1, 8> ppu_threads{ this, "PPU Threads", 2 }; // Amount of PPU threads running simultaneously (must be 2)
+		cfg::_bool ppu_yield_park{ this, "PPU Yield Park", false };
 		cfg::_bool ppu_debug{ this, "PPU Debug" };
 		cfg::_bool ppu_call_history{ this, "PPU Calling History" }; // Enable PPU calling history recording
 		cfg::_bool llvm_logs{ this, "Save LLVM logs" };

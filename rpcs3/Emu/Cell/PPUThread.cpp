@@ -3188,6 +3188,15 @@ void ppu_thread::cpu_wait(bs_t<cpu_flag> old)
 	state.wait(old);
 }
 
+void ppu_thread::maybe_park_after_yield()
+{
+	if (g_cfg.core.ppu_yield_park && !is_interrupt_thread && !res_notify && state.load() == +cpu_flag::wait &&
+		yield_park.should_park(cia, lr, syscall_history.index, get_system_time()))
+	{
+		state.wait(+cpu_flag::wait, atomic_wait_timeout{50'000});
+	}
+}
+
 void ppu_thread::exec_task()
 {
 #if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)

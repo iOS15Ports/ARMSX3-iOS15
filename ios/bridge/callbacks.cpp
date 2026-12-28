@@ -299,7 +299,7 @@ namespace armsx3::bridge
 			{
 				return std::make_unique<ios_trophy_notification>();
 			}),
-			// Upstream's English text from localized_emu.h; other languages are not translated.
+			// English or Simplified Chinese text for every localized_string_id (localized_strings.h).
 			.get_localized_string = ARMSX3_REAL(get_localized_string, [](localized_string_id id, const char* args)
 			{
 				note_localized(id);

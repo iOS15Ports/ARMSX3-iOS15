@@ -182,7 +182,7 @@ import UIKit
             guard steered || snapshot != lastSent[slot] || snapshot != pad.current else { continue }
             lastSent[slot] = snapshot
             pad.replace(with: snapshot)
-            pad.send(source: .controller)
+            pad.send()
         }
         if let held = slots.slot(of: Self.keyboardKey) {
             let reading = Dictionary(uniqueKeysWithValues: keyboardKeys.map { ($0, Float(1)) })
@@ -192,7 +192,7 @@ import UIKit
             if snapshot != lastSent[held] || snapshot != pad.current {
                 lastSent[held] = snapshot
                 pad.replace(with: snapshot)
-                pad.send(source: .controller)
+                pad.send()
             }
         }
         moveRoute(readings)
@@ -284,7 +284,7 @@ import UIKit
         guard moved != moveLast else { return }
         moveLast = moved
         pad.replace(with: moved)
-        pad.send(source: .controller)
+        pad.send()
     }
 
     private func moveOff() {
@@ -294,7 +294,7 @@ import UIKit
         moveHeldSince = nil
         pointer.recentre()
         moveTouch.recentre()
-        PadSnapshot.slot(6).reset(source: .controller)
+        PadSnapshot.slot(6).reset()
         PadSnapshot.slot(6).setConnected(false)
         if let lit = moveController, let held = self.slot(of: lit) { showSlot(held, on: lit) }
         moveController = nil
@@ -331,7 +331,7 @@ import UIKit
     // The touch pad's own buttons and sticks are never set or replaced here. `setting` nil lets go of the steering.
     func steerTouchPad(rateX: Double, rateY: Double, setting: GyroStick?) {
         if PadSnapshot.shared.setGyro(steer(0, rateX: rateX, rateY: rateY, setting: setting)) {
-            PadSnapshot.shared.send(source: .touch)
+            PadSnapshot.shared.send()
         }
     }
 
@@ -479,7 +479,7 @@ import UIKit
     private func settle(from before: [ControllerKey?]) {
         for n in before.indices where slots.holders[n] != before[n] {
             lastSent[n] = nil
-            PadSnapshot.slot(n).reset(source: .controller)
+            PadSnapshot.slot(n).reset()
             if n != 0 { PadSnapshot.slot(n).setConnected(slots.holders[n] != nil) }
         }
         for controller in controllersProvider() {
@@ -501,7 +501,7 @@ import UIKit
     private func loseSlot(of key: ControllerKey) {
         guard let slot = slots.lose(key) else { return }
         lastSent[slot] = nil
-        PadSnapshot.slot(slot).reset(source: .controller)
+        PadSnapshot.slot(slot).reset()
         if slot != 0 { PadSnapshot.slot(slot).setConnected(false) }
         NotificationCenter.default.post(name: .armsx3PlayerSlotsChanged, object: nil)
         onPlayerLost?(slot)
@@ -510,7 +510,7 @@ import UIKit
     private func releaseSlot(of key: ControllerKey) {
         guard let slot = slots.release(key) else { return }
         lastSent[slot] = nil
-        PadSnapshot.slot(slot).reset(source: .controller)
+        PadSnapshot.slot(slot).reset()
         if slot != 0 { PadSnapshot.slot(slot).setConnected(false) }
         NotificationCenter.default.post(name: .armsx3PlayerSlotsChanged, object: nil)
     }
@@ -528,12 +528,12 @@ import UIKit
     private func releasePads() {
         for slot in lastSent.indices where lastSent[slot] != nil {
             lastSent[slot] = nil
-            PadSnapshot.slot(slot).reset(source: .controller)
+            PadSnapshot.slot(slot).reset()
         }
         // Port 6's Move pad stays plugged in while the menu is open.
         if moveLast != nil {
             moveLast = nil
-            PadSnapshot.slot(6).reset(source: .controller)
+            PadSnapshot.slot(6).reset()
         }
     }
 

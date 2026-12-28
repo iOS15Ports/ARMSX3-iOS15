@@ -3,6 +3,7 @@
 #include "../CPU/CPUThread.h"
 #include "../CPU/Hypervisor.h"
 #include "../Memory/vm_ptr.h"
+#include "PPUYieldPark.h"
 #include "Utilities/lockless.h"
 #include "Utilities/BitField.h"
 
@@ -379,7 +380,9 @@ public:
 	ppu_thread* next_cpu{}; // LV2 sleep queues' node link
 	ppu_thread* next_ppu{}; // LV2 PPU running queue's node link
 	bool ack_suspend = false;
+	ppu_yield_park yield_park;
 
+	void maybe_park_after_yield();
 	be_t<u64>* get_stack_arg(s32 i, u64 align = alignof(u64));
 	void exec_task();
 	void fast_call(u32 addr, u64 rtoc, bool is_thread_entry = false);

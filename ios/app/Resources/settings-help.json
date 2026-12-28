@@ -140,7 +140,7 @@
   "Video@@Shader Loading Dialog@@Allow custom background": "Shows a background image during the native shader loading dialog/loading screen.\nBy default the used image will be <gamedir>/PS3_GAME/PIC1.PNG.",
   "Video@@Shader Loading Dialog@@Blur effect strength": "Changes the background image blur effect strength of the native shader loading dialog.\nThis may be used to improve readability and/or aesthetics.",
   "Video@@Shader Loading Dialog@@Darkening effect strength": "Changes the background image darkening effect strength of the native shader loading dialog.\nThis may be used to improve readability and/or aesthetics.",
-  "Video@@Shader Precision": "Controls the precision level of generated shaders. Low precision generates much faster code depending on the hardware, but can sometimes generate minor visual glitches or flicker.",
+  "Video@@Shader Precision": "Controls the precision level of generated shaders. Defaults to High, which keeps full picture quality. Low is a manual opt-in only: it generates much faster code depending on the hardware, but can sometimes generate minor visual glitches or flicker. Changing it recompiles shaders.",
   "Video@@Stretch To Display Area": "Overrides the aspect ratio and stretches the image to the full display area.",
   "Video@@Strict Rendering Mode": "Enforces strict compliance to the API specification.\nMight result in degraded performance in some games.\nCan resolve rare cases of missing graphics and flickering.\nIf unsure, don't use this option.",
   "Video@@Strict Texture Flushing": "Forces texture flushing even in situations where it is not necessary/correct. Known to cause visual artifacts, but useful for debugging certain texture cache issues.",

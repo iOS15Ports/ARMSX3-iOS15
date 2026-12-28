@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "发布 Release（TIPA、IPA）"
+        description: "发布 Release（IPA）"
         type: boolean
         default: true
       version:
@@ -212,11 +212,11 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event_name == 'push' && 'dev' || inputs.version }}
-          name: ARMSX3 for iOS 15 (${{ github.event_name == 'push' && 'dev' || inputs.version }})
+          name: ${{ github.event_name == 'push' && 'dev' || inputs.version }} # formal release title rule: v<version> only, no Chinese / no suffixes; notes may be Chinese
           prerelease: ${{ github.event_name == 'push' || inputs.version == 'dev' }}
           make_latest: ${{ github.event_name != 'push' && inputs.version != 'dev' }}
           target_commitish: ${{ github.sha }}
-          files: dist/*
+          files: dist/ARMSX3-iOS15-${{ github.event_name == 'push' && 'dev' || inputs.version }}.ipa
           body: |
             dev 滚动预发布：每次 dev 分支构建覆盖更新本 Release，下载链接固定。构建提交 ${{ github.sha }}。
 
@@ -230,8 +230,6 @@ jobs:
             - Release 不再分发源码包（占空间；GitHub 自动源码下载仍在）。
             - 实机结论（M1 iPadOS 15.6）：带 dynamic-codesigning 的包在 spawn 阶段被 PPL/trustcache 拒绝（Code 85），进程根本起不来；不带该 entitlement 的包进程能启动、scene 能激活。Madeira / Hitode / Hinoki 在 15.6 上跑 JIT 都不带 dynamic-codesigning，靠调试器附加（CS_DEBUGGED）。
             - `.ipa` - **主包（默认）**：无 dynamic-codesigning，entitlements 对齐 Madeira（get-task-allow + allow-jit + extended-virtual-addressing + increased-memory-limit）。用 TrollStore 安装（覆盖安装保留数据）。**JIT 开法：在 TrollStore 里长按图标选「Open with JIT」启动，或先用 StikDebug/StikJIT 类 helper 附加**；直接点图标启动则 JIT 关闭，可进界面浏览菜单（明确提示 JIT off），不能启动游戏。
-            - `.tipa` - 主包的同包副本。
-            - `-dyn.ipa` - 对照包：同二进制加回 dynamic-codesigning。**警告：当前设备态（M1 iPadOS 15.6）装它会 Code 85 打不开**，仅作其他设备/系统版本的判别，不要当主包。
             - 启动崩溃防护：compatOnChange initial 改异步延迟+幂等赋值、根观察者发布守卫；iOS<16（pre-TXM）dual-map 构造失败软失败（JIT off 安全进 UI，不再 abort）、跳过 StikDebug brk 握手、helper/debugger 附加成功（CS_DEBUGGED + stub 探针）才判 JIT on。
             - 启动面包屑：start/checkJIT/verdict/prepare 各阶段打 NSLog/os_log 进 syslog，下次崩溃可按最后一条 breadcrumb 定位。
             - 解释器兜底**未接**：RPCS3 的 PPU/SPU interpreter 配置存在，但本移植的 prepare/boot 门控、配置分层与 dual-map 池假设都是按 JIT 路线写的，未经实机验证硬接可能在 prepare 阶段崩；先保证 JIT off 能进 UI，解释器留待后续单独验证，不假装已支持。
