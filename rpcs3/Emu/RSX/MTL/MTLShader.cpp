@@ -8,6 +8,11 @@
 
 namespace mtl::shader
 {
+	static constexpr bool samples_texture(u32 opcode)
+	{
+		return opcode == RSX_FP_OPCODE_TEX || opcode == RSX_FP_OPCODE_TXP;
+	}
+
 	bool pack_constants(stage type, std::span<const u32> offsets, std::span<const std::byte> source, std::span<u32> output)
 	{
 		if (output.size() != offsets.size() * 4)
@@ -49,7 +54,7 @@ namespace mtl::shader
 			{
 				const OPDEST dst{inst.words[0]};
 				end = dst.end;
-				if (dst.opcode == RSX_FP_OPCODE_TEX)
+				if (samples_texture(dst.opcode | (SRC1{inst.words[2]}.opcode_hi << 6)))
 					textures |= 1u << dst.tex_num;
 				if (dst.src_attr_reg_num >= 4)
 					coords |= 1u << (dst.src_attr_reg_num - 4);
@@ -100,6 +105,7 @@ namespace mtl::shader
 			{RSX_VEC_OPCODE_FRC, RSX_FP_OPCODE_FRC, 1},
 			{RSX_VEC_OPCODE_FLR, RSX_FP_OPCODE_FLR, 1},
 			{0xff, RSX_FP_OPCODE_TEX, 1},
+			{0xff, RSX_FP_OPCODE_TXP, 1},
 		};
 
 		using operands = std::array<std::string, 3>;
@@ -119,7 +125,13 @@ namespace mtl::shader
 			case RSX_FP_OPCODE_MAX: return "max(" + src[0] + ", " + src[1] + ")";
 			case RSX_FP_OPCODE_FRC: return "fract(" + src[0] + ")";
 			case RSX_FP_OPCODE_FLR: return "floor(" + src[0] + ")";
-			case RSX_FP_OPCODE_TEX: return "tex" + to_string(unit) + ".sample(samp" + to_string(unit) + ", (" + src[0] + ").xy)";
+			case RSX_FP_OPCODE_TEX:
+			case RSX_FP_OPCODE_TXP:
+			{
+				std::string coords = "(" + src[0] + ").xy";
+				if (opcode == RSX_FP_OPCODE_TXP) coords += " / (" + src[0] + ").w";
+				return "tex" + to_string(unit) + ".sample(samp" + to_string(unit) + ", " + coords + ")";
+			}
 			default: return {};
 			}
 		}
@@ -129,6 +141,7 @@ namespace mtl::shader
 			if (opcode == RSX_FP_OPCODE_DP3) mask = 7;
 			if (opcode == RSX_FP_OPCODE_DP4) mask = 15;
 			if (opcode == RSX_FP_OPCODE_TEX) mask = 3;
+			if (opcode == RSX_FP_OPCODE_TXP) mask = 11;
 			u32 result = 0;
 			for (u32 lane = 0; lane < 4; ++lane)
 				if (mask & (1u << lane)) result |= 1u << swizzle[lane];
@@ -278,7 +291,7 @@ namespace mtl::shader
 				const bool half = !(config.fragment_control & CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS);
 				if (!dst.write_mask || dst.dest_reg >= written.size() || dst.fp16 != half || (dst.prec && !(half && dst.prec == RSX_FP_PRECISION_HALF)))
 					return "unsupported FP destination or precision";
-				if (opcode == RSX_FP_OPCODE_TEX)
+				if (samples_texture(opcode))
 				{
 					if (!(config.textures_2d & (1u << dst.tex_num))) return "unsupported texture unit " + to_string(dst.tex_num);
 					layout.texture_samplers |= 1u << dst.tex_num;

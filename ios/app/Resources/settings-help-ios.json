@@ -130,7 +130,7 @@
   "Video@@Read Depth Buffer": "Fills depth render targets with data from the emulated PS3 memory.",
   "Video@@Record With Overlays": "Includes the emulator's overlays in recordings and screenshots.",
   "Video@@Renderdoc Compatibility Mode": "Adds Vulkan debug markers so graphics capture tools give clearer captures. If unsure, leave it off.",
-  "Video@@Renderer": "Use Vulkan to play games. Experimental Metal supports clears, display and some untextured triangles. It skips unsupported draws, so frames may be incomplete or blank. Changes apply on the next boot.",
+  "Video@@Renderer": "Use Vulkan to play games. Experimental Metal can clear and display frames and draw some triangles with or without 2D textures. It skips unsupported draws, so frames may be incomplete or blank. Changes apply on the next boot.",
   "Video@@Resolution": "Leave this on 1280x720, which every PS3 game supports, and use 1920x1080 only if the game supports it. It is ignored when Resolution Scale is not 100%.",
   "Video@@Shader Compiler Threads": "Sets how many threads compile shaders. It only matters when the shader mode is one of the asynchronous modes.",
   "Video@@Shader Loading Dialog@@Allow custom background": "Shows a background image on the shader loading screen. By default it is the game's own PIC1.PNG artwork.",

@@ -4,6 +4,7 @@
 #include "MTLScanout.h"
 #include "MTLShader.h"
 #include "MTLSurface.h"
+#include "MTLTexture.h"
 #include "Emu/Cell/Modules/cellVideoOut.h"
 #include "Emu/Memory/vm.h"
 #include "Emu/RSX/Core/RSXRendererFactory.h"
@@ -69,31 +70,58 @@ kernel void fit_scanout(texture2d<float, access::read> image [[texture(0)]],
 		explicit operator bool() const { return library && function; }
 	};
 
+	struct fragment_unit
+	{
+		mtl::texture::binding binding{};
+		id<MTLTexture> texture = nil;
+		id<MTLSamplerState> sampler = nil;
+	};
+
 	struct guest_draw
 	{
 		mtl::pipeline_key key{};
 		id<MTLRenderPipelineState> pipeline = nil;
 		id<MTLDepthStencilState> depth = nil;
 		id<MTLBuffer> vertices = nil, indices = nil, vertex_constants = nil, fragment_constants = nil;
+		std::array<fragment_unit, rsx::limits::fragment_textures_count> units{};
 		alignas(16) std::array<float, 16> viewport;
 		rsx::scissor_state region{};
 		MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
 		u32 count = 0;
 	};
 
-	u16 simple_textures(const rsx::rsx_state& regs)
+	id<MTLSamplerState> make_sampler(id<MTLDevice> device, mtl::texture::sampler_key key)
 	{
-		u16 mask = 0;
-		for (u32 index = 0; index < regs.fragment_textures.size(); ++index)
+		const auto wrap = [](rsx::texture_wrap_mode mode)
 		{
-			const auto& texture = regs.fragment_textures[index];
-			const u32 dimension = (regs.registers[NV4097_SET_TEXTURE_FORMAT + index * 8] >> 4) & 15;
-			if (texture.enabled() && dimension == static_cast<u32>(rsx::texture_dimension::dimension2d) && !texture.cubemap() &&
-				(texture.format() & ~CELL_GCM_TEXTURE_LN) == CELL_GCM_TEXTURE_A8R8G8B8 && texture.remap() == RSX_TEXTURE_REMAP_IDENTITY &&
-				!texture.alpha_kill_enabled() && !texture.gamma() && !texture.argb_signed() && !texture.unsigned_remap() && !texture.bias())
-				mask |= 1u << index;
-		}
-		return mask;
+			if (mode == rsx::texture_wrap_mode::wrap) return MTLSamplerAddressModeRepeat;
+			if (mode == rsx::texture_wrap_mode::mirror) return MTLSamplerAddressModeMirrorRepeat;
+			return MTLSamplerAddressModeClampToEdge;
+		};
+		MTLSamplerDescriptor* descriptor = [MTLSamplerDescriptor new];
+		if (!descriptor) return nil;
+		descriptor.normalizedCoordinates = YES;
+		descriptor.sAddressMode = wrap(key.wrap_s);
+		descriptor.tAddressMode = wrap(key.wrap_t);
+		descriptor.minFilter = key.min_linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+		descriptor.magFilter = key.mag_linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+		descriptor.mipFilter = MTLSamplerMipFilterNotMipmapped;
+		return [device newSamplerStateWithDescriptor:descriptor];
+	}
+
+	id<MTLTexture> make_sampled_texture(id<MTLDevice> device, const mtl::texture::image_key& image, std::span<const u8> source)
+	{
+		std::unique_ptr<u8[]> pixels(new (std::nothrow) u8[image.decoded_bytes()]);
+		if (!pixels || !mtl::texture::decode_bgra(image, source, {pixels.get(), image.decoded_bytes()})) return nil;
+		MTLTextureDescriptor* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+			width:image.width height:image.height mipmapped:NO];
+		if (!descriptor) return nil;
+		descriptor.storageMode = MTLStorageModeShared;
+		descriptor.usage = MTLTextureUsageShaderRead;
+		id<MTLTexture> texture = [device newTextureWithDescriptor:descriptor];
+		if (!texture) return nil;
+		[texture replaceRegion:MTLRegionMake2D(0, 0, image.width, image.height) mipmapLevel:0 withBytes:pixels.get() bytesPerRow:image.width * 4];
+		return texture;
 	}
 
 	struct render_target
@@ -277,6 +305,8 @@ struct MTLGSRender::metal_state
 	std::atomic_bool command_failed{false};
 	mtl::framebuffer bound{};
 	mtl::surface_cache<render_target> surfaces;
+	mtl::texture::cache<id<MTLTexture>> textures;
+	std::map<mtl::texture::sampler_key, id<MTLSamplerState>> samplers;
 	mtl::shader::function_cache<guest_function> functions;
 	std::optional<guest_draw> pending_draw;
 	std::map<mtl::pipeline_key, id<MTLRenderPipelineState>> pipelines;
@@ -312,6 +342,35 @@ struct MTLGSRender::metal_state
 	bool read_stream(mtl::draw::stream stream)
 	{
 		return stream.bytes && !surfaces.overlaps(stream.address, stream.bytes) && read_snapshot(stream.address, stream.bytes);
+	}
+
+	u16 upload_textures(guest_draw& draw, u16 required)
+	{
+		const auto upload = [&](const mtl::texture::image_key& image, std::span<const u8> source)
+		{
+			id<MTLTexture> texture = make_sampled_texture(device, image, source);
+			return std::pair{texture, texture.allocatedSize};
+		};
+		usz source_budget = mtl::texture::max_bytes, decoded_budget = mtl::texture::max_bytes;
+		u16 ready = 0;
+		for (u32 index = 0; index < draw.units.size(); ++index)
+		{
+			if (!(required & (1u << index))) continue;
+			auto& unit = draw.units[index];
+			const auto& [image, key] = unit.binding;
+			const u32 bytes = static_cast<u32>(image.source_bytes());
+			if (bytes > source_budget || image.decoded_bytes() > decoded_budget || !read_stream({image.address, bytes})) break;
+			source_budget -= bytes;
+			decoded_budget -= image.decoded_bytes();
+			auto& sampler = samplers[key];
+			if (!sampler) sampler = make_sampler(device, key);
+			if (!sampler) break;
+			unit.sampler = sampler;
+			unit.texture = mtl::texture::get_or_upload(textures, image, {snapshot.get(), bytes}, upload);
+			if (!unit.texture) break;
+			ready |= 1u << index;
+		}
+		return ready;
 	}
 
 	bool upload_geometry(const rsx::context& ctx, mtl::draw::range vertices, guest_draw& draw)
@@ -447,15 +506,25 @@ struct MTLGSRender::metal_state
 			return {library, function};
 		};
 
+		u16 supported = 0;
+		for (u32 index = 0; index < draw.units.size(); ++index)
+		{
+			if (const auto binding = mtl::texture::describe(regs, index, local_size))
+			{
+				draw.units[index].binding = *binding;
+				supported |= 1u << index;
+			}
+		}
 		const state vp{stage::vertex, regs.vertex_attrib_output_mask()};
 		const state fp{stage::fragment, 0, regs.shader_control() & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS |
-			CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL), simple_textures(regs), regs.texcoord_control_mask()};
+			CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL), supported, regs.texcoord_control_mask()};
 		const auto& vertex = functions.get({vp, std::span(regs.transform_program).subspan(start * 4)}, compile);
 		const auto& fragment = functions.get({fp, words}, compile);
 		if (!vertex.resource) return skip_draw(vertex.error.c_str());
 		if (!fragment.resource) return skip_draw(fragment.error.c_str());
-		const auto pair = mtl::prepare_pipeline(vertex, fragment, bound);
-		if (!pair) return skip_draw("texture sampling, missing attributes or unmatched stage inputs");
+		const u16 uploaded = upload_textures(draw, fragment.layout.texture_samplers);
+		const auto pair = mtl::prepare_pipeline(vertex, fragment, bound, uploaded);
+		if (!pair) return skip_draw("missing texture, sampler, attribute or unmatched stage inputs");
 		draw.key = *pair;
 		if (!mtl::draw::configure_state(regs, draw.key)) return skip_draw("unsupported raster, depth or blend state");
 		auto* color = surfaces.find(bound[0]);
@@ -487,6 +556,24 @@ struct MTLGSRender::metal_state
 		return upload_geometry(ctx, {range.first, range.count}, draw);
 	}
 
+	void invalidate(u32 start, u64 end)
+	{
+		surfaces.invalidate(start, end);
+		textures.invalidate(start, end);
+	}
+
+	void apply_invalidations(const MTLGSRender& owner)
+	{
+		const auto invalidated = owner.m_invalidated.exchange({});
+		if (command_failed.exchange(false))
+		{
+			surfaces = {};
+			textures = {};
+		}
+		else if (invalidated.valid())
+			invalidate(invalidated.start, u64{invalidated.end} + 1);
+	}
+
 	struct submission
 	{
 		metal_state& state;
@@ -497,11 +584,7 @@ struct MTLGSRender::metal_state
 			: state(*owner.m_metal), slot(state.slots[state.next_slot])
 		{
 			dispatch_semaphore_wait(slot.ready, DISPATCH_TIME_FOREVER);
-			const auto invalidated = owner.m_invalidated.exchange({});
-			if (state.command_failed.exchange(false))
-				state.surfaces = {};
-			else if (invalidated.valid())
-				state.surfaces.invalidate(invalidated.start, u64{invalidated.end} + 1);
+			state.apply_invalidations(owner);
 		}
 
 		submission(const submission&) = delete;
@@ -775,7 +858,7 @@ void MTLGSRender::on_init()
 
 		state->scanout_pipeline = make_scanout_pipeline(state->device);
 		m_metal = std::move(state);
-		rsx_log.notice("Metal: Guest clears, limited untextured draws and scanout ready");
+		rsx_log.notice("Metal: Guest clears, limited textured draws and scanout ready");
 	}
 }
 
@@ -804,6 +887,7 @@ void MTLGSRender::on_unbind_context(rsx::context*)
 	{
 		m_metal->bound = {};
 		m_metal->surfaces = {};
+		m_metal->textures = {};
 		m_metal->pending_draw.reset();
 	}
 }
@@ -832,12 +916,13 @@ bool MTLGSRender::on_framebuffer_bound(const rsx::framebuffer_layout& layout)
 		if (!mtl::can_bind(layout, keys, index, m_ctx->rsxthr->local_mem_size))
 		{
 			const u64 span = u64{key.pitch} * key.height * layout.aa_factors[1];
-			m_metal->surfaces.invalidate(key.address, key.address + std::max<u64>(span, 1));
+			m_metal->invalidate(key.address, key.address + std::max<u64>(span, 1));
 			m_metal->warn_surface("unsupported layout, alias or local memory range");
 			continue;
 		}
 
 		m_metal->surfaces.invalidate(key.address, key.end(), &key);
+		m_metal->textures.invalidate(key.address, key.end());
 		m_metal->bound[index] = key;
 		info.address = key.address;
 		info.pitch = key.pitch;
@@ -866,6 +951,7 @@ bool MTLGSRender::can_draw() const
 	@autoreleasepool
 	{
 		auto& pending = m_metal->pending_draw;
+		m_metal->apply_invalidations(*this);
 		if (!pending->pipeline && !m_metal->prepare_draw(*m_ctx, *pending))
 			pending.reset();
 		return pending.has_value();
@@ -881,13 +967,16 @@ void MTLGSRender::on_invalidate_memory_range(rsx::context*, const utils::address
 void MTLGSRender::write_barrier(u32 address, u32 length)
 {
 	if (m_metal && length)
-		m_metal->surfaces.invalidate(address, u64{address} + length);
+		m_metal->invalidate(address, u64{address} + length);
 }
 
 bool MTLGSRender::scaled_image_from_memory(const rsx::blit_src_info&, const rsx::blit_dst_info& dst, bool)
 {
 	if (m_metal)
+	{
 		m_metal->surfaces.invalidate_blit(dst);
+		m_metal->textures.invalidate_blit(dst);
+	}
 	return false;
 }
 
@@ -933,6 +1022,13 @@ bool MTLGSRender::end_draw()
 		if (!m_frame || !m_frame->shown() || !color || (draw.depth && !depth) ||
 			mtl::sample_color(bound[0].address, bound[0], read_pixel) != color->tag)
 			return m_metal->skip_draw("inactive frame or changed attachments");
+		for (const auto& unit : draw.units)
+		{
+			if (!unit.texture) continue;
+			const auto* current = m_metal->textures.find(unit.binding.image);
+			if (!current || current->texture != unit.texture)
+				return m_metal->skip_draw("texture invalidated before submission");
+		}
 
 		id<MTLCommandBuffer> commands = [m_metal->queue commandBuffer];
 		MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -970,6 +1066,13 @@ bool MTLGSRender::end_draw()
 		[encoder setVertexBytes:draw.viewport.data() length:sizeof(draw.viewport) atIndex:bindings::viewport_buffer];
 		if (draw.vertex_constants) [encoder setVertexBuffer:draw.vertex_constants offset:0 atIndex:bindings::constant_buffer];
 		if (draw.fragment_constants) [encoder setFragmentBuffer:draw.fragment_constants offset:0 atIndex:bindings::constant_buffer];
+		for (u32 index = 0; index < draw.units.size(); ++index)
+		{
+			const auto& unit = draw.units[index];
+			if (!unit.texture) continue;
+			[encoder setFragmentTexture:unit.texture atIndex:index];
+			[encoder setFragmentSamplerState:unit.sampler atIndex:index];
+		}
 		if (draw.indices)
 			[encoder drawIndexedPrimitives:draw.primitive indexCount:draw.count indexType:MTLIndexTypeUInt32 indexBuffer:draw.indices indexBufferOffset:0];
 		else

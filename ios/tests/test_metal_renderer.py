@@ -518,6 +518,204 @@ int main()
 """
 
 
+TEXTURE_DRIVER = r"""
+#include "MTLTexture.h"
+#include <cassert>
+#include <cstdlib>
+#include <set>
+
+namespace utils { u64 _get_main_tid() { return 0; } }
+namespace logs { registerer::registerer(channel&) {} }
+namespace fmt { [[noreturn]] void raw_verify_error(std::source_location, const char8_t*, usz) { std::abort(); } }
+
+using namespace mtl::texture;
+constexpr u32 base = rsx::constants::local_mem_base;
+constexpr image_key linear{base, 12, 2, 2, CELL_GCM_TEXTURE_A8R8G8B8, false};
+
+void test_registers()
+{
+	rsx::rsx_state regs;
+	auto& raw = regs.registers;
+	raw.fill(0);
+	constexpr u32 unit = 15, offset = unit * 8;
+	raw[NV4097_SET_TEXTURE_FORMAT + offset] = 0x0001a529;
+	raw[NV4097_SET_TEXTURE_IMAGE_RECT + offset] = 0x20002;
+	raw[NV4097_SET_TEXTURE_CONTROL0 + offset] = 0x80060000;
+	raw[NV4097_SET_TEXTURE_CONTROL1 + offset] = RSX_TEXTURE_REMAP_IDENTITY;
+	raw[NV4097_SET_TEXTURE_CONTROL3 + unit] = 12;
+	raw[NV4097_SET_TEXTURE_ADDRESS + offset] = 0x30201;
+	raw[NV4097_SET_TEXTURE_FILTER + offset] = 0x2052000;
+	const auto sample = describe(regs, unit, 20);
+	assert(sample && sample->image == linear && !sample->sampler.min_linear && sample->sampler.mag_linear);
+	assert(sample->sampler.wrap_s == rsx::texture_wrap_mode::wrap && sample->sampler.wrap_t == rsx::texture_wrap_mode::mirror);
+	assert(!describe(regs, 0, 20) && !describe(regs, 16, 20));
+	assert(!describe(regs, unit, 19) && !describe(regs, unit, ~0u));
+	for (const auto& [reg, bits] : std::array<std::pair<u32, u32>, 20>{{
+		{NV4097_SET_TEXTURE_FORMAT, 3}, {NV4097_SET_TEXTURE_FORMAT, 4}, {NV4097_SET_TEXTURE_FORMAT, 8},
+		{NV4097_SET_TEXTURE_FORMAT, 16}, {NV4097_SET_TEXTURE_FORMAT, 0x4000}, {NV4097_SET_TEXTURE_FORMAT, 0x10000},
+		{NV4097_SET_TEXTURE_FORMAT, 0x30000}, {NV4097_SET_TEXTURE_CONTROL0, 1u << 31}, {NV4097_SET_TEXTURE_CONTROL0, 4},
+		{NV4097_SET_TEXTURE_CONTROL0, 16}, {NV4097_SET_TEXTURE_CONTROL0, 1u << 19}, {NV4097_SET_TEXTURE_CONTROL1, 1},
+		{NV4097_SET_TEXTURE_FILTER, 1}, {NV4097_SET_TEXTURE_FILTER, 1u << 28}, {NV4097_SET_TEXTURE_ADDRESS, 1u << 12},
+		{NV4097_SET_TEXTURE_ADDRESS, 1u << 20}, {NV4097_SET_TEXTURE_ADDRESS, 1u << 24}, {NV4097_SET_TEXTURE_IMAGE_RECT, 2},
+		{NV4097_SET_TEXTURE_OFFSET, 1}, {NV4097_SET_TEXTURE_OFFSET, 0x7ffffffc}}})
+	{
+		raw[reg + offset] ^= bits;
+		assert(!describe(regs, unit, 1024));
+		raw[reg + offset] ^= bits;
+	}
+	for (u32 pitch : {0, 4, 9, 16388})
+	{
+		raw[NV4097_SET_TEXTURE_CONTROL3 + unit] = pitch;
+		assert(!describe(regs, unit, 65536));
+	}
+	for (u32 format : {0x85, 0x86, 0x87, 0x88})
+	{
+		raw[NV4097_SET_TEXTURE_FORMAT + offset] = 0x10029 | (format << 8);
+		const auto packed = describe(regs, unit, 16);
+		assert(packed && packed->image.swizzled && packed->image.pitch == (format < 0x87 ? 8 : 16));
+	}
+	raw[NV4097_SET_TEXTURE_FORMAT + offset] = 0x00018129;
+	assert(!describe(regs, unit, 1024));
+}
+
+void test_samplers()
+{
+	std::set<sampler_key> keys;
+	for (u32 wrap_s = 0; wrap_s < 16; ++wrap_s)
+	for (u32 wrap_t = 0; wrap_t < 16; ++wrap_t)
+	for (u32 min_filter = 0; min_filter < 8; ++min_filter)
+	for (u32 mag_filter = 0; mag_filter < 8; ++mag_filter)
+	{
+		const auto key = decode_sampler(wrap_s | (wrap_t << 8), (min_filter << 16) | (mag_filter << 24));
+		const auto valid = [](u32 mode) { return (mode >= 1 && mode <= 3) || mode == 5; };
+		assert(key.has_value() == (valid(wrap_s) && valid(wrap_t) && min_filter >= 1 && min_filter <= 6 && mag_filter >= 1 && mag_filter <= 2));
+		if (!key) continue;
+		assert(key->min_linear == !(min_filter & 1) && key->mag_linear == (mag_filter == 2));
+		keys.insert(*key);
+	}
+	assert(keys.size() == 36 && decode_sampler(0x505, 0x1020000) == decode_sampler(0x303, 0x1060000));
+}
+
+void test_argb()
+{
+	const u8 source[] = {1,2,3,4, 5,6,7,8, 99,99,99,99, 9,10,11,12, 0,14,15,16};
+	std::array<u8, 16> output{};
+	assert(decode_bgra(linear, source, output));
+	assert((output == std::array<u8, 16>{4,3,2,1, 8,7,6,5, 12,11,10,9, 16,15,14,0}));
+	assert(!decode_bgra(linear, {source, 19}, output) && !decode_bgra(linear, source, {output.data(), 15}));
+	assert(!decode_bgra({}, source, output));
+	assert((!image_key{base, 12, 3, 2, linear.format, true}.valid(24)));
+	assert((!image_key{base, 16384, 4096, 4096, linear.format, false}.valid(mtl::scanout::max_local_bytes)));
+	assert((!image_key{base, 0xfffffffc, 1, 65535, linear.format, false}.valid(1024)));
+	for (u16 width : {1, 2, 4, 8, 16})
+	for (u16 height : {1, 2, 4, 8, 16})
+	{
+		const image_key packed{base, width * 4u, width, height, linear.format, true};
+		std::array<u8, 1024> input{}, expected{}, decoded{};
+		for (u32 row = 0; row < height; ++row)
+		for (u32 column = 0; column < width; ++column)
+		{
+			u32 index = 0, shift = 0;
+			for (u32 bit = 1; bit < std::max(width, height); bit *= 2)
+			{
+				if (bit < width) index |= !!(column & bit) << shift++;
+				if (bit < height) index |= !!(row & bit) << shift++;
+			}
+			input[index * 4 + 1] = expected[(row * width + column) * 4 + 2] = row * width + column;
+		}
+		assert(decode_bgra(packed, input, decoded) && decoded == expected);
+	}
+}
+
+void test_dxt()
+{
+	image_key image{base, 24, 5, 5, CELL_GCM_TEXTURE_COMPRESSED_DXT1, false};
+	std::array<u8, 41> bytes{};
+	auto source = std::span(bytes).subspan(1);
+	std::array<u8, 101> output{};
+	output.back() = 99;
+	source[1] = 0xf8;
+	source[2] = 31;
+	source[4] = 0xe4;
+	source[12] = 3;
+	source[24] = 0xe0;
+	source[25] = 7;
+	source[32] = 31;
+	assert(image.source_bytes() == 40 && image.valid(40) && !image.valid(39));
+	assert(!decode_bgra(image, source.first(39), output) && decode_bgra(image, source, output));
+	const u8 top[] = {0,0,255,255, 255,0,0,255, 85,0,170,255, 170,0,85,255, 0,0,0,0};
+	assert(!std::memcmp(output.data(), top, sizeof(top)) && output[81] == 255 && output[96] == 255 && output.back() == 99);
+	image = {base, 16, 4, 1, CELL_GCM_TEXTURE_COMPRESSED_DXT23, true};
+	bytes.fill(0);
+	source[0] = 0xf1;
+	source[1] = 0x80;
+	source[9] = 0xf8;
+	assert(decode_bgra(image, source, output) && output[2] == 255 && output[3] == 17 && output[7] == 255 && output[11] == 0 && output[15] == 136);
+	image.format = CELL_GCM_TEXTURE_COMPRESSED_DXT45;
+	source[0] = 255;
+	source[1] = 0;
+	source[2] = 0x88;
+	source[3] = 6;
+	assert(decode_bgra(image, source, output) && output[3] == 255 && output[7] == 0 && output[11] == 218 && output[15] == 182);
+	source[0] = 10;
+	source[1] = 20;
+	source[2] = 0x3e;
+	assert(decode_bgra(image, source, output) && output[3] == 0 && output[7] == 255);
+	image = {base, 32, 16, 8, CELL_GCM_TEXTURE_COMPRESSED_DXT1, true};
+	std::array<u8, 64> blocks{};
+	std::array<u8, 512> packed{};
+	blocks[16] = 31;
+	assert(decode_bgra(image, blocks, packed) && packed[32] == 255 && packed[256] == 0);
+}
+
+void test_cache()
+{
+	cache<int> images;
+	std::array<u8, 20> source{};
+	int uploads = 0;
+	usz allocated = 16;
+	const auto upload = [&](const image_key&, std::span<const u8>) { return std::pair{++uploads, allocated}; };
+	const auto load = [&](image_key key) { return get_or_upload(images, key, source, upload); };
+	assert(load(linear) == 1 && load(linear) == 1 && uploads == 1);
+	for (const auto& other : {image_key{base, 8, 2, 2, linear.format, false}, image_key{base, 12, 1, 2, linear.format, false},
+		image_key{base, 12, 2, 1, linear.format, false}, image_key{base, 12, 2, 2, linear.format, true},
+		image_key{base, 12, 2, 2, CELL_GCM_TEXTURE_COMPRESSED_DXT1, false}})
+		assert(!images.find(other));
+	source[6] = 1;
+	assert(load(linear) == 2 && load(linear) == 2);
+	images.invalidate(base + 20, base + 21);
+	assert(load(linear) == 2);
+	images.invalidate(base + 19, base + 20);
+	assert(load(linear) == 3);
+	source[12] = 1;
+	assert(!get_or_upload(images, linear, source, [](auto, auto) { return std::pair{0, 16}; }) && !images.find(linear));
+	assert(!get_or_upload(images, linear, std::span(source).first(19), upload) && uploads == 3);
+	const auto at = [](u32 slot) { auto key = linear; key.address += 32 * slot; return key; };
+	for (u32 slot = 0; slot < images.entry_limit; ++slot) assert(load(at(slot)));
+	assert(images.find(at(0)) && load(at(images.entry_limit)) && images.find(at(0)) && !images.find(at(1)));
+	allocated = images.byte_limit - source.size();
+	assert(load(at(100)) && !images.find(linear));
+	++allocated;
+	assert(!load(linear) && images.find(at(100)));
+	rsx::blit_dst_info dst{};
+	dst.rsx_address = at(100).address;
+	dst.clip_width = dst.clip_height = 1;
+	dst.bpp = 4;
+	images.invalidate_blit(dst);
+	assert(!images.find(at(100)));
+}
+
+int main()
+{
+	test_registers();
+	test_samplers();
+	test_argb();
+	test_dxt();
+	test_cache();
+}
+"""
+
+
 SHADER_DRIVER = r"""
 #include "MTLShader.h"
 #include "MTLSurface.h"
@@ -665,6 +863,30 @@ fragment Colors rsx_fragment(Varyings values [[stage_in]], constant float4* cons
 	assert(!mtl::prepare_pipeline(vs, fs, bound));
 	bound[0] = {rsx::constants::local_mem_base, 16, 4, 1, rsx::surface_color_format::a8r8g8b8};
 	assert(!mtl::prepare_pipeline(vs, fs, bound));
+	assert(!mtl::prepare_pipeline(vs, fs, bound, 1 << 4));
+	assert(mtl::prepare_pipeline(vs, fs, bound, 1 << 5));
+	auto both = fragment(RSX_FP_OPCODE_TEX);
+	both[0] ^= guest((5 << 17) | 3);
+	auto project = fragment(RSX_FP_OPCODE_TXP);
+	project[0] ^= guest((5 ^ 15) << 17);
+	append(both, project);
+	config = fp;
+	config.textures_2d = 0x8001;
+	const auto& multi = cache.get({config, both}, [](stage, const std::string& source, std::string&)
+	{
+		assert(source.find("tex0 [[texture(0)]], sampler samp0 [[sampler(0)]]") != std::string::npos);
+		assert(source.find("tex15 [[texture(15)]], sampler samp15 [[sampler(15)]]") != std::string::npos);
+		assert(source.find("tex15.sample(samp15, (values.v4).xy / (values.v4).w)") != std::string::npos);
+		return 1;
+	});
+	assert(multi.layout.texture_samplers == 0x8001 && mtl::prepare_pipeline(vs, multi, bound, 0x8001));
+	assert(!mtl::prepare_pipeline(vs, multi, bound, 1) && !mtl::prepare_pipeline(vs, multi, bound, 0x8000));
+	config.textures_2d = 1;
+	rejected(config, both);
+	config = fp;
+	config.texcoord_2d = 1;
+	rejected(config, fragment(RSX_FP_OPCODE_TXP));
+	assert(program(config, fragment(RSX_FP_OPCODE_TXP, 4, fin & ~(3u << 15))).translate().error.empty());
 	const auto& plain = cache.get({fp, fragment(RSX_FP_OPCODE_MOV)}, [](stage, const std::string&, std::string&) { return 1; });
 	const auto pair = mtl::prepare_pipeline(vs, plain, bound);
 	assert(pair && pair->vertex_shader == vs.id && pair->fragment_shader == plain.id && plain.id != fs.id);
@@ -700,7 +922,7 @@ void test_instructions()
 	}
 	for (u32 opcode = 1; opcode < 128; ++opcode)
 	{
-		const bool accepted = opcode <= 6 || opcode == 8 || opcode == 9 || opcode == 16 || opcode == 17 || opcode == 23;
+		const bool accepted = opcode <= 6 || opcode == 8 || opcode == 9 || opcode == 16 || opcode == 17 || opcode == 23 || opcode == 24;
 		assert(program(fp, fragment(opcode)).translate().error.empty() == accepted);
 	}
 	auto matrix = vertex(RSX_VEC_OPCODE_NOP);
@@ -832,6 +1054,9 @@ class MetalLogic(unittest.TestCase):
 
     def test_geometry_upload_and_draw_state(self):
         self.run_driver(DRAW_DRIVER, standard="gnu++20")
+
+    def test_texture_decode_sampler_and_cache(self):
+        self.run_driver(TEXTURE_DRIVER, standard="gnu++20")
 
     def test_shader_translation_bindings_and_cache(self):
         self.run_driver(SHADER_DRIVER, str(EMU / "RSX/MTL/MTLShader.cpp"), standard="gnu++20")

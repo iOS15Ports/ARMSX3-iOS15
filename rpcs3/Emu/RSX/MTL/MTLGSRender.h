@@ -36,5 +36,5 @@ private:
 
 	struct metal_state;
 	std::unique_ptr<metal_state> m_metal;
-	atomic_t<utils::address_range32> m_invalidated{};
+	mutable atomic_t<utils::address_range32> m_invalidated{};
 };

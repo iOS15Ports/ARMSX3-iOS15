@@ -215,12 +215,12 @@ namespace mtl
 		return clear_plan{mask, previous};
 	}
 
-	template <typename Resource>
-	class surface_cache
+	template <typename Key, typename Resource>
+	class image_cache
 	{
 		struct entry
 		{
-			surface_key key;
+			Key key;
 			Resource resource;
 			usz bytes;
 		};
@@ -242,9 +242,9 @@ namespace mtl
 			return &found->resource;
 		}
 
-		Resource* find(const surface_key& key)
+		Resource* find(const Key& key)
 		{
-			return find_if([&](const surface_key& candidate) { return candidate == key; });
+			return find_if([&](const Key& candidate) { return candidate == key; });
 		}
 
 		bool overlaps(u32 address, u32 bytes) const
@@ -255,7 +255,7 @@ namespace mtl
 			});
 		}
 
-		void invalidate(u32 start, u64 end, const surface_key* keep = nullptr)
+		void invalidate(u32 start, u64 end, const Key* keep = nullptr)
 		{
 			if (start >= end)
 				return;
@@ -284,7 +284,7 @@ namespace mtl
 				invalidate(static_cast<u32>(start), end);
 		}
 
-		Resource* insert(const surface_key& key, Resource resource, usz bytes)
+		Resource* insert(const Key& key, Resource resource, usz bytes)
 		{
 			if (!bytes || bytes > byte_limit)
 				return nullptr;
@@ -298,6 +298,9 @@ namespace mtl
 			return &m_entries.emplace_front(entry{key, std::move(resource), bytes}).resource;
 		}
 	};
+
+	template <typename Resource>
+	using surface_cache = image_cache<surface_key, Resource>;
 
 	struct depth_key
 	{
@@ -331,10 +334,10 @@ namespace mtl
 	};
 
 	template <typename Shader>
-	std::optional<pipeline_key> prepare_pipeline(const Shader& vertex, const Shader& fragment, const framebuffer& bound)
+	std::optional<pipeline_key> prepare_pipeline(const Shader& vertex, const Shader& fragment, const framebuffer& bound, u16 uploaded = 0)
 	{
 		if (!vertex.resource || !fragment.resource || !vertex.layout.vertex_inputs || vertex.layout.fragment_outputs ||
-			(fragment.layout.varyings & ~vertex.layout.varyings) || fragment.layout.texture_samplers ||
+			(fragment.layout.varyings & ~vertex.layout.varyings) || vertex.layout.texture_samplers || fragment.layout.texture_samplers != uploaded ||
 			fragment.layout.fragment_outputs != 1 || !bound[0].address)
 			return std::nullopt;
 

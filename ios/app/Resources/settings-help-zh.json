@@ -135,7 +135,7 @@
   "Video@@Read Depth Buffer": "使用模拟的 PS3 内存中的数据填充深度渲染目标。",
   "Video@@Record With Overlays": "在录制和截图中包含模拟器的叠加层。",
   "Video@@Renderdoc Compatibility Mode": "添加 Vulkan 调试标记，使图形捕获工具提供更清晰的捕获结果。如果不确定，请保持关闭。",
-  "Video@@Renderer": "请使用 Vulkan 运行游戏。实验性的 Metal 支持清除和显示帧缓冲区，并能绘制部分无纹理三角形。不支持的绘制会被跳过，画面可能不完整或空白。更改在下次启动游戏时生效。",
+  "Video@@Renderer": "请使用 Vulkan 运行游戏。实验性的 Metal 支持清除和显示帧缓冲区，并能绘制部分带有二维纹理或无纹理的三角形。不支持的绘制会被跳过，画面可能不完整或空白。更改在下次启动游戏时生效。",
   "Video@@Resolution": "请保持为 1280x720，所有 PS3 游戏都支持该分辨率；仅在游戏支持时使用 1920x1080。当分辨率缩放不是 100% 时，此项会被忽略。",
   "Video@@Shader Compiler Threads": "设置用于编译着色器的线程数。仅当着色器模式为异步模式之一时才有意义。",
   "Video@@Shader Loading Dialog@@Allow custom background": "在着色器加载屏幕上显示背景图像。默认为游戏自带的 PIC1.PNG 美术图。",
