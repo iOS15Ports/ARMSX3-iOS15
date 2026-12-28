@@ -665,6 +665,7 @@ if(APPLE)
         RSX/MTL/MTLShader.h
         RSX/MTL/MTLSurface.h
         RSX/MTL/MTLTexture.h
+        RSX/MTL/MTLTransfer.h
     )
     target_compile_definitions(rpcs3_emu PUBLIC HAVE_METAL=1)
     set_target_properties(rpcs3_emu PROPERTIES

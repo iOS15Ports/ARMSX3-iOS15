@@ -12,6 +12,20 @@
 namespace mtl::texture
 {
 	constexpr u32 max_bytes = 32 * 1024 * 1024;
+	constexpr u32 max_levels = std::bit_width(scanout::max_dimension);
+
+	struct mip_chain
+	{
+		struct level
+		{
+			u16 width, height;
+			u32 pitch;
+			u64 source_offset, decoded_offset;
+		};
+
+		std::array<level, max_levels> levels{};
+		u64 source_bytes = 0, decoded_bytes = 0;
+	};
 
 	struct image_key
 	{
@@ -19,6 +33,7 @@ namespace mtl::texture
 		u16 width, height;
 		u8 format;
 		bool swizzled;
+		u16 levels = 1;
 
 		bool operator==(const image_key&) const = default;
 
@@ -37,30 +52,61 @@ namespace mtl::texture
 		constexpr u32 columns() const { return block_bytes() == 4 ? width : (width + 3u) / 4; }
 		constexpr u32 rows() const { return block_bytes() == 4 ? height : (height + 3u) / 4; }
 		constexpr u32 row_bytes() const { return columns() * block_bytes(); }
-		constexpr u64 source_bytes() const { return height ? u64{pitch} * (rows() - 1) + row_bytes() : 0; }
+
+		constexpr u16 level_limit() const
+		{
+			const u32 side = block_bytes() == 4 ? std::max(width, height) : std::max(1, std::min(width, height) / 4);
+			return std::bit_width(side);
+		}
+
+		constexpr mip_chain layout() const
+		{
+			mip_chain chain;
+			if (!width || !height || !levels || levels > max_levels || levels > level_limit()) return chain;
+			auto level = *this;
+			for (u32 index = 0; index < levels; ++index)
+			{
+				chain.levels[index] = {level.width, level.height, level.pitch, chain.source_bytes, chain.decoded_bytes};
+				chain.source_bytes += u64{level.pitch} * (level.rows() - 1) + (index + 1 == levels ? level.row_bytes() : level.pitch);
+				chain.decoded_bytes += u64{level.width} * level.height * 4;
+				level.width = std::max(1, level.width / 2);
+				level.height = std::max(1, level.height / 2);
+				if (swizzled) level.pitch = level.row_bytes();
+			}
+			return chain;
+		}
+
+		constexpr u64 source_bytes() const { return layout().source_bytes; }
 		constexpr u64 end() const { return address + source_bytes(); }
-		constexpr usz decoded_bytes() const { return usz{width} * height * 4; }
+		constexpr usz decoded_bytes() const { return layout().decoded_bytes; }
 
 		constexpr bool valid(u32 local_size) const
 		{
 			if (!block_bytes() || !width || !height || width > scanout::max_dimension || height > scanout::max_dimension ||
 				address % block_bytes() || pitch % block_bytes() || pitch < row_bytes() || pitch > scanout::max_dimension * 4 ||
-				address < rsx::constants::local_mem_base || local_size > scanout::max_local_bytes ||
-				end() > u64{rsx::constants::local_mem_base} + local_size || source_bytes() > max_bytes || decoded_bytes() > max_bytes)
+				address < rsx::constants::local_mem_base || local_size > scanout::max_local_bytes || (swizzled && pitch != row_bytes()))
 				return false;
-			return !swizzled || (pitch == row_bytes() && (block_bytes() != 4 || (std::has_single_bit(width) && std::has_single_bit(height))));
+			if ((block_bytes() == 4 ? swizzled : levels > 1) && (!std::has_single_bit(width) || !std::has_single_bit(height)))
+				return false;
+			const auto chain = layout();
+			return chain.source_bytes && chain.source_bytes <= max_bytes && chain.decoded_bytes <= max_bytes &&
+				address + chain.source_bytes <= u64{rsx::constants::local_mem_base} + local_size;
 		}
 	};
+
+	enum class mip_filter : u8 { none, nearest, linear };
 
 	struct sampler_key
 	{
 		rsx::texture_wrap_mode wrap_s, wrap_t;
 		bool min_linear, mag_linear;
+		mip_filter mip = mip_filter::none;
+		u16 min_lod = 0, max_lod = 0;
 
 		auto operator<=>(const sampler_key&) const = default;
 	};
 
-	constexpr std::optional<sampler_key> decode_sampler(u32 address, u32 filter)
+	constexpr std::optional<sampler_key> decode_sampler(u32 address, u32 filter, u32 control = 0, u16 levels = 1)
 	{
 		using enum rsx::texture_wrap_mode;
 		const auto wrap_mode = [](u32 value)
@@ -80,7 +126,17 @@ namespace mtl::texture
 			return std::nullopt;
 		const bool linear = min_filter == CELL_GCM_TEXTURE_LINEAR || min_filter == CELL_GCM_TEXTURE_LINEAR_NEAREST ||
 			min_filter == CELL_GCM_TEXTURE_LINEAR_LINEAR;
-		return sampler_key{wrap_s, wrap_t, linear, mag_filter == CELL_GCM_TEXTURE_LINEAR};
+		const u32 min_lod = (control >> 19) & 0xfff, max_lod = (control >> 7) & 0xfff;
+		if (!levels || levels > max_levels || min_lod > max_lod) return std::nullopt;
+		sampler_key key{wrap_s, wrap_t, linear, mag_filter == CELL_GCM_TEXTURE_LINEAR};
+		if (levels > 1 && min_filter >= CELL_GCM_TEXTURE_NEAREST_NEAREST)
+		{
+			const u32 last = (levels - 1u) << 8;
+			key.mip = min_filter >= CELL_GCM_TEXTURE_NEAREST_LINEAR ? mip_filter::linear : mip_filter::nearest;
+			key.min_lod = std::min(min_lod, last);
+			key.max_lod = std::min(max_lod, last);
+		}
+		return key;
 	}
 
 	struct binding
@@ -100,27 +156,28 @@ namespace mtl::texture
 		const u32 filter = raw[NV4097_SET_TEXTURE_FILTER + base];
 		const u32 offset = raw[NV4097_SET_TEXTURE_OFFSET + base] & 0x7fff'ffff;
 		constexpr u32 local_2d = (CELL_GCM_LOCATION_LOCAL + 1) | (CELL_GCM_TEXTURE_BORDER_COLOR << 3) | (CELL_GCM_TEXTURE_DIMENSION_2 << 4);
-		constexpr u32 alpha_kill_aniso_min_lod = (1u << 2) | (7u << 4) | (0xfffu << 19);
+		constexpr u32 alpha_kill_aniso = (1u << 2) | (7u << 4);
 		constexpr u32 aniso_bias_remap_gamma = (15u << 4) | (15u << 12) | (0xffu << 20);
 		constexpr u32 lod_bias_signed = 0x1fff | (15u << 28);
-		if (!(control >> 31) || (control & alpha_kill_aniso_min_lod) || (format & 0xff) != local_2d || (format >> 16) != 1 ||
+		if (!(control >> 31) || (control & alpha_kill_aniso) || (format & 0xff) != local_2d ||
 			(address & aniso_bias_remap_gamma) || (filter & lod_bias_signed) || raw[NV4097_SET_TEXTURE_CONTROL1 + base] != RSX_TEXTURE_REMAP_IDENTITY ||
 			local_size > scanout::max_local_bytes || offset >= local_size)
 			return std::nullopt;
 
-		const auto sampler = decode_sampler(address, filter);
 		const u32 rect = raw[NV4097_SET_TEXTURE_IMAGE_RECT + base];
 		const u8 type = static_cast<u8>(format >> 8);
 		image_key image{rsx::constants::local_mem_base + offset, raw[NV4097_SET_TEXTURE_CONTROL3 + unit] & 0xfffff,
 			static_cast<u16>(rect >> 16), static_cast<u16>(rect), static_cast<u8>(type & ~CELL_GCM_TEXTURE_LN), !(type & CELL_GCM_TEXTURE_LN)};
 		if (image.swizzled) image.pitch = image.row_bytes();
+		image.levels = std::min(static_cast<u16>(format >> 16), image.level_limit());
+		const auto sampler = decode_sampler(address, filter, control, image.levels);
 		if (!sampler || !image.valid(local_size)) return std::nullopt;
 		return binding{image, *sampler};
 	}
 
-	inline bool decode_bgra(const image_key& image, std::span<const u8> source, std::span<u8> output)
+	inline bool decode_level(const image_key& image, std::span<const u8> source, std::span<u8> output)
 	{
-		if (!image.valid(scanout::max_local_bytes) || source.size() < image.source_bytes() || output.size() < image.decoded_bytes())
+		if (image.levels != 1 || !image.valid(scanout::max_local_bytes) || source.size() < image.source_bytes() || output.size() < image.decoded_bytes())
 			return false;
 
 		if (image.format == CELL_GCM_TEXTURE_A8R8G8B8)
@@ -162,6 +219,20 @@ namespace mtl::texture
 					std::memcpy(output.data() + index * 4, pixels + line * 4, count * 4);
 				}
 			}
+		}
+		return true;
+	}
+
+	inline bool decode_bgra(const image_key& image, std::span<const u8> source, std::span<u8> output)
+	{
+		const auto chain = image.layout();
+		if (!image.valid(scanout::max_local_bytes) || source.size() < chain.source_bytes || output.size() < chain.decoded_bytes)
+			return false;
+		for (u32 index = 0; index < image.levels; ++index)
+		{
+			const auto& level = chain.levels[index];
+			const image_key key{static_cast<u32>(image.address + level.source_offset), level.pitch, level.width, level.height, image.format, image.swizzled};
+			if (!decode_level(key, source.subspan(level.source_offset), output.subspan(level.decoded_offset))) return false;
 		}
 		return true;
 	}

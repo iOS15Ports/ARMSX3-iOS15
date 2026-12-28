@@ -10,7 +10,7 @@ namespace mtl::shader
 {
 	static constexpr bool samples_texture(u32 opcode)
 	{
-		return opcode == RSX_FP_OPCODE_TEX || opcode == RSX_FP_OPCODE_TXP;
+		return opcode == RSX_FP_OPCODE_TEX || opcode == RSX_FP_OPCODE_TXP || opcode == RSX_FP_OPCODE_TXL || opcode == RSX_FP_OPCODE_TXB;
 	}
 
 	bool pack_constants(stage type, std::span<const u32> offsets, std::span<const std::byte> source, std::span<u32> output)
@@ -106,6 +106,8 @@ namespace mtl::shader
 			{RSX_VEC_OPCODE_FLR, RSX_FP_OPCODE_FLR, 1},
 			{0xff, RSX_FP_OPCODE_TEX, 1},
 			{0xff, RSX_FP_OPCODE_TXP, 1},
+			{0xff, RSX_FP_OPCODE_TXL, 2},
+			{0xff, RSX_FP_OPCODE_TXB, 2},
 		};
 
 		using operands = std::array<std::string, 3>;
@@ -127,21 +129,24 @@ namespace mtl::shader
 			case RSX_FP_OPCODE_FLR: return "floor(" + src[0] + ")";
 			case RSX_FP_OPCODE_TEX:
 			case RSX_FP_OPCODE_TXP:
+			case RSX_FP_OPCODE_TXL:
+			case RSX_FP_OPCODE_TXB:
 			{
 				std::string coords = "(" + src[0] + ").xy";
 				if (opcode == RSX_FP_OPCODE_TXP) coords += " / (" + src[0] + ").w";
+				if (opcode == RSX_FP_OPCODE_TXL) coords += ", level((" + src[1] + ").x)";
+				if (opcode == RSX_FP_OPCODE_TXB) coords += ", bias((" + src[1] + ").x)";
 				return "tex" + to_string(unit) + ".sample(samp" + to_string(unit) + ", " + coords + ")";
 			}
 			default: return {};
 			}
 		}
 
-		u32 read_mask(FP_opcode opcode, u32 mask, const shuffle& swizzle)
+		u32 read_mask(FP_opcode opcode, u32 mask, const shuffle& swizzle, u32 operand = 0)
 		{
 			if (opcode == RSX_FP_OPCODE_DP3) mask = 7;
 			if (opcode == RSX_FP_OPCODE_DP4) mask = 15;
-			if (opcode == RSX_FP_OPCODE_TEX) mask = 3;
-			if (opcode == RSX_FP_OPCODE_TXP) mask = 11;
+			if (samples_texture(opcode)) mask = operand ? 1 : opcode == RSX_FP_OPCODE_TXP ? 11 : 3;
 			u32 result = 0;
 			for (u32 lane = 0; lane < 4; ++lane)
 				if (mask & (1u << lane)) result |= 1u << swizzle[lane];
@@ -303,7 +308,7 @@ namespace mtl::shader
 				{
 					const SRC_Common src{words[arg + 1]};
 					const shuffle swizzle{src.swizzle_x, src.swizzle_y, src.swizzle_z, src.swizzle_w};
-					const u32 lanes = read_mask(op->fragment, dst.write_mask, swizzle);
+					const u32 lanes = read_mask(op->fragment, dst.write_mask, swizzle, arg);
 					switch (src.reg_type)
 					{
 					case RSX_FP_REGISTER_TYPE_TEMP:

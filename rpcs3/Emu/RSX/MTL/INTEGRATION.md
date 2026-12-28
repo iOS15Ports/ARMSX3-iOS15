@@ -1,17 +1,17 @@
 # ARMSX3: native Metal bring-up (iOS 15.5)
 
-**Expected result: guest clears, limited triangles with or without 2D textures, and scanout.**
+**Expected result: guest clears, limited textured triangles, color transfers and scanout.**
 Metal can draw into a matching, previously cleared color target and display
-it, or show an image already in guest local memory. Unsupported draws are
-skipped, not handed to Vulkan. Unsupported shaders and textures or missing GPU-to-guest
-writeback can still leave frames blank, stale or incomplete. There are no
+it, copy it into guest local memory, or display a CPU-written image. Unsupported
+draws are skipped, not handed to Vulkan. Unsupported shaders, textures and
+memory accesses can still leave frames blank, stale or incomplete. There are no
 overlays, screenshot readback or calls into Vulkan/MoltenVK.
 
-## Stage 6 status
+## Stage 7 status
 
 Wired in source; an Apple build and device validation are still required.
 Vulkan remains the iOS default. Choose **Settings → Renderer → Renderer →
-Metal (experimental, limited textured draws)** and start a new session. The global and
+Metal (experimental, limited draws and blits)** and start a new session. The global and
 per-game settings files store `Video` → `Renderer: Metal`, not the display
 label. The product override no longer pins Vulkan on Metal builds, and the
 title database cannot select a renderer. On iOS, old Null or OpenGL settings
@@ -58,8 +58,9 @@ must be texel-aligned and the last visible byte must fit in local memory.
   Unrelated buffers survive rotation between display addresses. Textures are
   allocated on the first supported clear. The least-recently-used cache holds
   at most 32 entries and 64 MiB, charging the larger of nominal and allocated
-  bytes. A clear also limits its destination set to 64 MiB. Temporary scissor
-  textures, uploads and resources retained by in-flight commands are additional.
+  bytes plus any saved guest color bytes. A clear also limits its destination
+  set to 64 MiB. Temporary scissor textures, staging buffers, uploads and
+  resources retained by in-flight commands are additional.
 - Full clears use a render pass with clear/store actions, no draw. Preserve a
   defined, unselected depth/stencil aspect with load/store. Track which
   channels are defined and which have a uniform value. Masked color clears
@@ -73,16 +74,65 @@ must be texel-aligned and the last visible byte must fit in local memory.
   If preserving masked channels, stencil bits or pixels outside the rectangle
   needs unavailable contents, discard the affected entry rather than widening
   the clear. Empty regions and disabled masks do nothing.
-- Context switches drop the bindings and cache. Memory notifications are
-  coalesced atomically and applied on the RSX thread; DMA write barriers and
-  blit destinations also invalidate overlaps. Swizzled blits drop the cache.
-  `scaled_image_from_memory` returns false for the core CPU fallback. No
-  guest blit acceleration, sampling of render targets, VM page
-  protection, GPU readback or guest writeback is implemented. CPU blits and
-  captures cannot read Metal-only clears or draws. Direct CPU writes can bypass the
-  hooks: three guest pixel samples (first, middle, last) detect some changes
-  before color reuse, **not** arbitrary or concurrent writes.
+- Context switches drop the bindings and cache. DMA write barriers and blit
+  destinations invalidate overlaps. Swizzled local blits drop both image
+  caches. Three guest pixel samples (first, middle, last) detect some direct
+  CPU writes before color reuse. Transfers require a stronger check below.
 - The scanout compute pipeline is independent of guest shaders.
+
+## Color writeback and guest blits
+
+`rsx::thread::flush_guest_data` in `RSXThread.cpp` requests a synchronous
+read via `on_invalidate_memory_range`.
+Only an ordinary `read` on the RSX thread for the bound context flushes
+fully contained, cached color targets before invalidating the range. Treat
+the incoming end as inclusive, including `0xffffffff` for a global flush.
+Off-thread notifications, writes and unmaps only queue invalidation. In
+particular `NV47/HW/nv0039.cpp` issues `write_barrier` **after** DMA; writing
+back there would overwrite the DMA result. The core's `read_barrier` handles
+ZCULL, not color downloads. There is no access-violation handler, page
+protection or continuous `Write Color Buffers` emulation. No automatic
+writeback at flip, eviction or context switch.
+
+- `MTLTransfer.h` requires single-sample local linear color, complete RGBA
+  definition, and at most 32 MiB per image at a 256-byte-aligned staging
+  pitch. A full initializing clear saves the visible guest bytes if they fit
+  the surface budget. A full replacement refreshes them; partial clears and
+  draws preserve the baseline. Allocation or snapshot failure disables the
+  transfer, not scanout. RGB-only initial contents cannot supply alpha.
+- Drain the three submission permits and process invalidations **before**
+  using the cache. A synchronous blit on the same queue copies the private
+  texture into a shared buffer. Wait for completed status before accessing
+  the pixels. Reverse the four physical bytes: BGRA → ARGB, RGBA → ABGR;
+  preserve A and force X to the surface's Z/O value. Never use the scanout
+  path that forces opaque alpha. Compare every visible source byte with the
+  saved baseline, check the destination mapping and use `vm::try_access`
+  for visible rows only. Padding is not written. This is not atomic against
+  racing CPU writes or unmaps; a late failure can leave a prefix of rows.
+- `NV47/HW/nv3089.cpp` calls `scaled_image_from_memory` for decoded SRCCOPY
+  unless CPU processing is forced. Accept both DMA handles set to local
+  framebuffer, 4-byte A8R8G8B8 to A8R8G8B8, exact cached source key and no
+  overlap. The destination must be uncached or exactly replace a cached
+  A8R8G8B8 surface. Local tiling is transparent; main-memory reservation
+  locks are not entered. Validate base plus decoded offsets in 64 bits;
+  never use the guest pointers. Accept positive scales that reproduce the
+  reported dimensions exactly. Apply the clip origin in **scaled source**
+  space, not to the destination. Both decoded origins already include the
+  engine's integer input-offset adjustment.
+- For 1:1 copies or nearest scaling, pack from the GPU readback on the CPU
+  at pixel centers. Return true only after all destination writes succeed.
+  A filtered scale instead writes back the matching **source**, invalidates
+  it and returns false for the core's interpolation. Invalidate destination
+  surfaces and texture uploads on either path. The result is guest memory,
+  not a new Metal render attachment; further draws require a fresh clear.
+  This is synchronous and can stall. Other cases (including RGB565, main
+  memory, swizzled output, mirrors, incompatible aliases, missing or stale
+  surfaces) return false without claiming the copy. Core fallback or forced
+  CPU blits can still read stale memory when no readback was possible.
+- Depth/stencil and MSAA are intentionally excluded. `VKRenderTargets.cpp`
+  and `VKResolveHelper` convert individual samples to/from an expanded
+  single-sample layout. A hardware average would lose data, and Metal has
+  neither multisampled attachments nor a matching draw/restore path.
 
 ## Guest shaders
 
@@ -112,7 +162,7 @@ neither instruction variants nor game compatibility.
 | --- | --- | --- |
 | VP vector | NOP, MOV, MUL, ADD, MAD, DP3, DP4, MIN, MAX, FRC, FLR | 11/24 (45.83%) |
 | VP scalar | NOP only | 1/21 (4.76%) |
-| FP | NOP, MOV, MUL, ADD, MAD, DP3, DP4, MIN, MAX, FRC, FLR, TEX, TXP | 13/67 (19.40%) |
+| FP | NOP, MOV, MUL, ADD, MAD, DP3, DP4, MIN, MAX, FRC, FLR, TEX, TXP, TXL, TXB | 15/67 (22.39%) |
 
 - `rsx_vertex`: float4 `[[attribute(n)]]` for each used input 0–15. VP R0–31,
   direct constants 0–467, vector masks, swizzle, abs/negate, saturation and
@@ -138,7 +188,9 @@ neither instruction variants nor game compatibility.
   TEX samples normalized XY; TXP samples XY/W after source modifiers and
   swizzling. Both use `texture2d<float>.sample` with implicit derivatives.
   TXP needs the projected W lane even if the destination mask only writes X.
-  TXD, TXL, TXB, bump, expand and vertex sampling are unsupported.
+  Like `Program/GLSLCommon.cpp`, TXL and TXB use source 0 XY and **source
+  1 X** for explicit `level()` or derivative `bias()` respectively, after
+  modifiers and swizzle. TXD, bump, expand and vertex sampling are unsupported.
 - On a miss `newLibraryWithSource` compiles MSL 2.4 synchronously on the RSX
   thread; `newFunctionWithName` must also succeed. A 64-entry per-device LRU
   retains libraries, functions and layouts or negative results until eviction
@@ -152,7 +204,7 @@ neither instruction variants nor game compatibility.
 `MTLTexture.h` validates the raw NV4097 state without throwing on bad enums.
 Only FP-referenced units need to be enabled and supported. Require normalized
 local 2D, no cube or stored border (`BORDER_COLOR` bit set), identity remap
-`0xAAE4`, **one declared level**, minimum LOD and bias zero, 1× anisotropy
+`0xAAE4`, a nonzero declared level count, zero FILTER bias, 1× anisotropy
 and no aniso bias, signed conversion, gamma, expansion or alpha kill. Reject
 main memory, render-target feedback and any overlap with a cached GPU surface.
 No sampling from a placeholder image or a previous draw's bindings.
@@ -170,6 +222,14 @@ No sampling from a placeholder image or a previous draw's bindings.
   layouts ignore the pitch register. No native BC requirement: the app's
   `ThemeSceneRenderer.supportsBC` checks `supportsBCTextureCompression` only
   from iOS 16.4. Use CPU decode on every device for the iOS 15.5 path.
+- Clamp the declared count as in `RSXTexture.cpp`: up to the 1×1 level for
+  ARGB (at most 13 levels), or until the smaller DXT axis has one block.
+  Retain single-level edge blocks; require power-of-two axes for multi-level
+  DXT. Halve each texel axis independently, rounding down to at least one.
+  Linear levels retain the register pitch, packed levels recompute tight
+  pitches. Each next level begins after **all** rows of the previous level
+  including final-row padding, with no inter-level alignment. Only the last
+  level can omit final padding. Decode each Morton level independently.
 - Require 1–4096 texels per axis, block-aligned address and pitch, pitch
   from one full row through 16 KiB. Bound the local span through the last
   visible block in 64 bits, including intervening padding. Each draw has
@@ -178,19 +238,23 @@ No sampling from a placeholder image or a previous draw's bindings.
   comparison catches direct guest changes between snapshots; no protection
   against writes racing a copy or made after it without notification.
 - A separate 32-entry, 64 MiB LRU keys by address, base format, width,
-  height, effective pitch and layout. Charge the saved source plus the
+  height, effective pitch, layout and effective level count. Charge the saved source plus the
   larger of nominal and allocated texture bytes. On a miss, `replaceRegion`
-  fills level 0 of a new shared shader-read texture; never mutate a texture
+  fills every declared effective level of a new shared shader-read texture;
+  never generate missing mipmaps or mutate a texture
   referenced by an in-flight draw. The reusable guest snapshot, temporary
   decode and resources retained by commands are outside the LRU budget.
   Overlapping replacements and framebuffer binds evict entries. Use the
   surface invalidation hooks for notifications, DMA, blits, context changes
   and command errors. This cannot recover GPU-only contents after eviction.
-- Samplers are cached per device by S/T wrap and independent min/mag filters
-  (at most 36 keys). Map wrap → repeat, mirror → mirror repeat, clamp and
+- Cache up to 128 sampler states by S/T wrap, independent min/mag filters,
+  mip filter and effective LOD clamps. Map wrap → repeat, mirror → mirror repeat, clamp and
   clamp-to-edge → clamp-to-edge as in Vulkan. Reject border and mirror-once
-  modes. Use nearest or linear; a mip minifier with only one level keeps
-  its within-level filter. No convolution, mip filtering or mip generation.
+  modes. Minifiers 1–2 use level zero; 3–4 choose the nearest mip and 5–6
+  interpolate mips. Odd minifiers use nearest texels, even ones linear.
+  A single-level image keeps only the within-level filter. Decode unsigned
+  4.8 min/max LOD from CONTROL0 bits 19–30 and 7–18, reject inverted ranges,
+  and cap each at the last level. No convolution, sampler bias or generation.
 - Shader and PSO keys do not depend on guest addresses or sampler values.
   A draw must upload **every** required texture/sampler pair, including
   sparse slots. Recheck the exact cached textures after taking the queue
@@ -282,8 +346,8 @@ the following state, and successful pipeline creation and data uploads.
 - Guest clears, draws and flips share one queue and three per-slot permits. Each
   submission waits for its own slot before reuse or resize. Early exits
   release locally; only completion releases a committed slot. Command errors
-  flag cache invalidation on the next submission. Only the CPU snapshot is
-  shared synchronously between geometry, texture uploads and flips. Normal command
+  flag cache invalidation on the next submission. The reusable CPU snapshot is
+  shared synchronously between geometry, texture uploads, transfers and flips. Normal command
   buffers retain per-draw GPU resources until completion.
 
 ## Build on Apple
@@ -308,7 +372,8 @@ Run `python3 ios/tests/test_metal_renderer.py -v` on a C++20 host. This exercise
 selection, layout, clipping, byte order, scaling, surface keys, guest tags,
 eviction, clear masks, golden MSL, opcode and malformed-input rejection,
 constant packing, attribute conversion, index expansion, register gating,
-texture decoding, rectangular swizzles, sampler keys, source changes, sparse
+texture decoding, rectangular swizzles, mip offsets, LOD clamps, transfer
+regions, readback byte order, guest changes, sampler keys, sparse
 bindings, mock compile failures and pipeline keys, not the Apple SDK, VM or GPU.
 
 On Apple, enable Metal API Validation, GPU capture and RSX trace. Use the
@@ -337,9 +402,27 @@ capture. Change a texel between draws, then change just filtering or wrap:
 expect a new image then a reused image with a different sampler, same PSO.
 Repeat with a rectangular Morton pattern, BC1/2/3 alpha fixtures, TXP with
 nonunit W, two units and a DMA overwrite. Disable one referenced unit, bind
-the color target as input, request a mip chain or cross local memory's end:
+the color target as input, request zero levels or cross local memory's end:
 expect no geometry and recovery on the next valid draw. Rotate more than 32
 images with all slots busy and inspect memory and command-buffer errors.
+
+For mip testing use `FORMAT=0x0003A529`, `IMAGE_RECT=0x00040004`,
+`CONTROL3=20`, `FILTER=0x02060000`. Fill 4×4, 2×2 and 1×1 with distinct
+colors at guest byte offsets 0, 80 and 120. `CONTROL0=0x88008000` pins
+level 1. Restore `0x80060000` and test TXL with source 1 X = 0, 1, 1.5, 2,
+then TXB on minified geometry. Inspect the three Metal levels and change
+only the last guest texel. Check nearest vs linear mips, a truncated tail,
+packed rectangular Morton, and an 8×8 → 4×4 DXT chain.
+
+Blit the cleared/drawn 64×64 target to a different pitched local buffer via
+NV3089. Test 1:1 and `DS_DX=DT_DY=0x00080000` (2×) with ZOH, a nonzero
+output offset and a cropped clip. Check `guest blit`, preserved alpha and
+untouched padding, then sample the result or flip it. For FOH scaling expect
+`wrote back blit source` then CPU interpolation, not Metal blit success.
+Request a global guest-data flush and inspect `wrote back color surface`,
+ARGB and ABGR memory, X values and padding. Repeat with an unsampled guest
+pixel changed, RGB-only clear, depth, invalidated memory, overlap, MSAA and
+command errors. Verify no stale writeback and recovery after a fresh clear.
 
 Change just constants (same IDs, new pixels), then code or pipeline state
 (different pipeline). Try KIL, missing END, mismatched varying,
@@ -348,7 +431,8 @@ clear. Expect throttled skips, **no geometry pass** for rejected cases and
 no stale draw on recovery. Stress more than 64 functions and 128 pipelines.
 
 Enable Metal API Validation on device. Select Metal, restart, and verify
-`Guest clears, limited textured draws and scanout ready`. Use a guest CPU-written pattern with distinct
+`Guest clears, limited draws, mip sampling, color transfers and scanout ready`.
+Use a guest CPU-written pattern with distinct
 corner colors, zero X bytes and non-black padding. Flip alternating buffers in
 both AV orders. Verify orientation, colors, opaque output and centered black
 bars. Capture a valid frame: one clear/store pass, zero draws, one blit and one
@@ -372,7 +456,7 @@ Rough effort for one engineer familiar with RSX and Metal, not game compatibilit
 | Stage | Exit criterion | Effort |
 | --- | --- | --- |
 | Bring-up | Apple build, device smoke test, lifecycle and GPU capture | 2–4 days |
-| Textures | Validate uploads and samplers on device, then expand formats, mip chains, remaps and memory coverage | 2–4 weeks |
+| Textures | Validate mip uploads and samplers on device, then expand formats, remaps and memory coverage | 2–4 weeks |
 | Surfaces | Track color/depth aliases and cache invalidation; pass guest clear, blit and readback tests | 3–6 weeks |
 | Shaders | Validate compiled subset and bindings; expand precision, control flow, texture and export support | 4–8 weeks |
 | Geometry and pipeline cache | Validate first draws, then expand fetch modes, fixed-function coverage, batching and cache policy | 3–6 weeks |

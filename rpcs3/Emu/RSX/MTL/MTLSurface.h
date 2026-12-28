@@ -247,6 +247,12 @@ namespace mtl
 			return find_if([&](const Key& candidate) { return candidate == key; });
 		}
 
+		template <typename Visit>
+		void for_each(Visit visit) const
+		{
+			for (const auto& item : m_entries) visit(item.key, item.resource);
+		}
+
 		bool overlaps(u32 address, u32 bytes) const
 		{
 			return std::any_of(m_entries.begin(), m_entries.end(), [&](const entry& item)

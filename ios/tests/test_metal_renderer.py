@@ -518,6 +518,193 @@ int main()
 """
 
 
+TRANSFER_DRIVER = r"""
+#include "MTLTransfer.h"
+#include <cassert>
+#include <limits>
+
+using namespace mtl;
+using namespace mtl::transfer;
+using namespace rsx::blit_engine;
+using color = rsx::surface_color_format;
+constexpr u32 base = rsx::constants::local_mem_base;
+constexpr surface_key input{base, 16, 3, 2, color::a8r8g8b8};
+constexpr auto full = writeback(input, 0, 1ull << 32, 28);
+static_assert(full && full->source == input && full->destination == input && full->valid(28));
+static_assert(!writeback(input, base + 1, input.end(), 28) && !writeback(input, base, input.end() - 1, 28));
+static_assert(!writeback(input, base, input.end(), 27));
+static_assert(!writeback({base, 16, 3, 2, {}, rsx::surface_depth_format2::z24s8_uint}, 0, 1ull << 32, 28));
+static_assert(!color_surface({base, 16384, 4096, 2049, input.color}, scanout::max_local_bytes));
+static_assert(staging_pitch(input) == 256 && staging_pitch({base, 260, 65, 1, input.color}) == 512);
+static_assert(!readable({RSX_GCM_CLEAR_COLOR_RGB_MASK}) && readable({RSX_GCM_CLEAR_COLOR_RGBA_MASK}));
+
+constexpr auto pixels = []
+{
+	std::array<u8, 268> data{};
+	for (u32 row = 0; row < 2; ++row)
+	for (u32 column = 0; column < 3; ++column)
+	for (u32 channel = 0; channel < 4; ++channel)
+		data[row * 256 + column * 4 + channel] = row * 12 + column * 4 + channel;
+	return data;
+}();
+
+void test_writeback()
+{
+	std::array<u8, 28> memory;
+	memory.fill(0xaa);
+	const auto read = [&](u32 address, u8* data, u32 size)
+	{
+		assert(address >= base && address - base + size <= memory.size());
+		std::memcpy(data, memory.data() + address - base, size);
+		return true;
+	};
+	std::array<u8, 24> original{}, output{};
+	assert(copy_rows(input, original, read) && unchanged(input, original, read));
+	memory[13] = 0;
+	assert(unchanged(input, original, read));
+	memory[5] = 0;
+	assert(!unchanged(input, original, read));
+	assert(!unchanged(input, std::span(original).first(23), read));
+	assert(!unchanged(input, original, [](u32, u8*, u32) { return false; }));
+	assert(!pack(*full, std::span(pixels).first(267), output) && !pack(*full, pixels, std::span(output).first(23)));
+	for (auto format : {color::a8r8g8b8, color::a8b8g8r8, color::x8r8g8b8_o8r8g8b8, color::x8b8g8r8_o8b8g8r8,
+		color::x8r8g8b8_z8r8g8b8, color::x8b8g8r8_z8b8g8r8})
+	{
+		auto key = input;
+		key.color = format;
+		assert(pack(*writeback(key, base, key.end(), 28), pixels, output));
+		const bool alpha = format == color::a8r8g8b8 || format == color::a8b8g8r8;
+		const u8 fixed = format == color::x8r8g8b8_o8r8g8b8 || format == color::x8b8g8r8_o8b8g8r8 ? 255 : 0;
+		for (u32 offset = 0; offset < output.size(); offset += 4)
+		{
+			assert(output[offset] == (alpha ? offset + 3 : fixed));
+			assert(output[offset + 1] == offset + 2 && output[offset + 2] == offset + 1 && output[offset + 3] == offset);
+		}
+	}
+	assert(pack(*full, pixels, output));
+	assert(copy_rows(input, output, [&](u32 address, u8* data, u32 size)
+	{
+		assert(size == 12 && (address == base || address == base + 16));
+		std::memcpy(memory.data() + address - base, data, size);
+		return true;
+	}));
+	assert(unchanged(input, output, read) && memory[12] == 0xaa && memory[13] == 0 && memory[15] == 0xaa);
+	u32 calls = 0;
+	const auto fail = [&](u32, u8*, u32) { ++calls; return false; };
+	assert(!copy_rows(input, std::span(output).first(23), fail) && calls == 0);
+	assert(!copy_rows(input, output, fail) && calls == 1);
+	auto tight = input;
+	tight.pitch = 12;
+	assert(copy_rows(tight, output, [](u32 address, u8*, u32 bytes) { return address == base && bytes == 24; }));
+}
+
+constexpr auto source = []
+{
+	rsx::blit_src_info src{};
+	src.format = transfer_source_format::a8r8g8b8;
+	src.origin = transfer_origin::center;
+	src.width = 3;
+	src.height = 2;
+	src.pitch = 16;
+	src.bpp = 4;
+	src.dma = CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER;
+	src.rsx_address = base;
+	return src;
+}();
+
+constexpr auto destination = []
+{
+	rsx::blit_dst_info dst{};
+	dst.format = transfer_destination_format::a8r8g8b8;
+	dst.width = dst.clip_width = 6;
+	dst.height = dst.clip_height = 4;
+	dst.scale_x = dst.scale_y = 2;
+	dst.pitch = 32;
+	dst.bpp = 4;
+	dst.offset_x = dst.offset_y = 1;
+	dst.dma = CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER;
+	dst.rsx_address = base + 32;
+	return dst;
+}();
+
+void test_blit()
+{
+	constexpr auto scaled = blit(source, destination, 188);
+	static_assert(scaled && scaled->source == input && scaled->destination.address == base + 68 && scaled->destination.end() == base + 188);
+	static_assert(!blit(source, destination, 187) && scaled->needs_filter(true) && !scaled->needs_filter(false));
+	std::array<u8, 96> output{};
+	assert(pack(*scaled, pixels, output));
+	for (u32 row = 0; row < 4; ++row)
+	for (u32 column = 0; column < 6; ++column)
+	for (u32 channel = 0; channel < 4; ++channel)
+		assert(output[row * 24 + column * 4 + channel] == row / 2 * 12 + column / 2 * 4 + 3 - channel);
+	auto dst = destination;
+	dst.clip_x = 1;
+	dst.clip_y = 2;
+	dst.clip_width = 4;
+	dst.clip_height = 1;
+	const auto crop = blit(source, dst, 84);
+	assert(crop && crop->destination.address == base + 68 && pack(*crop, pixels, output));
+	assert(output[0] == 15 && output[4] == 19 && output[8] == 19 && output[12] == 23);
+	dst.width = 3;
+	dst.height = dst.clip_height = 1;
+	dst.clip_y = 0;
+	dst.clip_width = 2;
+	dst.scale_x = 1;
+	dst.scale_y = .5f;
+	const auto shrink = blit(source, dst, 76);
+	assert(shrink && pack(*shrink, pixels, output) && output[0] == 19 && output[4] == 23);
+	dst.height = 2;
+	dst.scale_y = 1;
+	dst.clip_x = 0;
+	auto src = source;
+	src.origin = transfer_origin::corner;
+	src.offset_x = src.offset_y = 1;
+	const auto copy = blit(src, dst, 76);
+	assert(copy && !copy->needs_filter(true) && pack(*copy, pixels, output) && output[0] == 19 && output[4] == 23);
+	++src.offset_x;
+	assert(!blit(src, dst, 76));
+
+	for (u32 index = 0; index < 21; ++index)
+	{
+		src = source;
+		dst = destination;
+		switch (index)
+		{
+		case 0: src.format = transfer_source_format::r5g6b5; break;
+		case 1: dst.format = transfer_destination_format::r5g6b5; break;
+		case 2: src.dma = 0; break;
+		case 3: dst.dma = 0; break;
+		case 4: dst.swizzled = true; break;
+		case 5: src.pitch = 8; break;
+		case 6: dst.pitch = 24; break;
+		case 7: src.rsx_address += 2; break;
+		case 8: dst.rsx_address = 0xfffffffcu; break;
+		case 9: dst.clip_width = 0; break;
+		case 10: dst.clip_y = 1; break;
+		case 11: dst.scale_y = -2; break;
+		case 12: dst.scale_x = std::numeric_limits<float>::quiet_NaN(); break;
+		case 13: dst.scale_y = std::numeric_limits<float>::infinity(); break;
+		case 14: dst.width = 7; break;
+		case 15: dst.rsx_address = base; dst.offset_y = 0; break;
+		case 16: src.bpp = 2; break;
+		case 17: dst.bpp = 2; break;
+		case 18: src.origin = static_cast<transfer_origin>(0xff); break;
+		case 19: src.offset_y = 1; break;
+		case 20: dst.pitch = 0xfffffffcu; dst.offset_y = 65535; break;
+		}
+		assert(!blit(src, dst, scanout::max_local_bytes));
+	}
+}
+
+int main()
+{
+	test_writeback();
+	test_blit();
+}
+"""
+
+
 TEXTURE_DRIVER = r"""
 #include "MTLTexture.h"
 #include <cassert>
@@ -550,11 +737,11 @@ void test_registers()
 	assert(sample->sampler.wrap_s == rsx::texture_wrap_mode::wrap && sample->sampler.wrap_t == rsx::texture_wrap_mode::mirror);
 	assert(!describe(regs, 0, 20) && !describe(regs, 16, 20));
 	assert(!describe(regs, unit, 19) && !describe(regs, unit, ~0u));
-	for (const auto& [reg, bits] : std::array<std::pair<u32, u32>, 20>{{
+	for (const auto& [reg, bits] : std::array<std::pair<u32, u32>, 19>{{
 		{NV4097_SET_TEXTURE_FORMAT, 3}, {NV4097_SET_TEXTURE_FORMAT, 4}, {NV4097_SET_TEXTURE_FORMAT, 8},
 		{NV4097_SET_TEXTURE_FORMAT, 16}, {NV4097_SET_TEXTURE_FORMAT, 0x4000}, {NV4097_SET_TEXTURE_FORMAT, 0x10000},
-		{NV4097_SET_TEXTURE_FORMAT, 0x30000}, {NV4097_SET_TEXTURE_CONTROL0, 1u << 31}, {NV4097_SET_TEXTURE_CONTROL0, 4},
-		{NV4097_SET_TEXTURE_CONTROL0, 16}, {NV4097_SET_TEXTURE_CONTROL0, 1u << 19}, {NV4097_SET_TEXTURE_CONTROL1, 1},
+		{NV4097_SET_TEXTURE_CONTROL0, 1u << 31}, {NV4097_SET_TEXTURE_CONTROL0, 4},
+		{NV4097_SET_TEXTURE_CONTROL0, 16}, {NV4097_SET_TEXTURE_CONTROL0, 0xd00u << 19}, {NV4097_SET_TEXTURE_CONTROL1, 1},
 		{NV4097_SET_TEXTURE_FILTER, 1}, {NV4097_SET_TEXTURE_FILTER, 1u << 28}, {NV4097_SET_TEXTURE_ADDRESS, 1u << 12},
 		{NV4097_SET_TEXTURE_ADDRESS, 1u << 20}, {NV4097_SET_TEXTURE_ADDRESS, 1u << 24}, {NV4097_SET_TEXTURE_IMAGE_RECT, 2},
 		{NV4097_SET_TEXTURE_OFFSET, 1}, {NV4097_SET_TEXTURE_OFFSET, 0x7ffffffc}}})
@@ -563,6 +750,14 @@ void test_registers()
 		assert(!describe(regs, unit, 1024));
 		raw[reg + offset] ^= bits;
 	}
+	raw[NV4097_SET_TEXTURE_FORMAT + offset] = 0x0002a529;
+	raw[NV4097_SET_TEXTURE_CONTROL0 + offset] |= 0x80u << 19;
+	const auto chain = describe(regs, unit, 28);
+	assert(chain && chain->image.levels == 2 && chain->sampler.mip == mip_filter::linear);
+	assert(chain->sampler.min_lod == 128 && chain->sampler.max_lod == 256 && !describe(regs, unit, 27));
+	raw[NV4097_SET_TEXTURE_FORMAT + offset] = 0xffffa529;
+	assert(describe(regs, unit, 28)->image == chain->image);
+	raw[NV4097_SET_TEXTURE_FORMAT + offset] = 0x0001a529;
 	for (u32 pitch : {0, 4, 9, 16388})
 	{
 		raw[NV4097_SET_TEXTURE_CONTROL3 + unit] = pitch;
@@ -594,6 +789,72 @@ void test_samplers()
 		keys.insert(*key);
 	}
 	assert(keys.size() == 36 && decode_sampler(0x505, 0x1020000) == decode_sampler(0x303, 0x1060000));
+	constexpr u32 clamps = (0x180u << 19) | (0x280u << 7);
+	for (u32 filter = 1; filter <= 6; ++filter)
+	{
+		const auto key = decode_sampler(0x303, 0x1000000 | (filter << 16), clamps, 4);
+		assert(key && key->mip == (filter <= 2 ? mip_filter::none : filter <= 4 ? mip_filter::nearest : mip_filter::linear));
+		assert(key->min_lod == (filter <= 2 ? 0 : 384) && key->max_lod == (filter <= 2 ? 0 : 640));
+		assert(key->min_linear == !(filter & 1) && !key->mag_linear);
+	}
+	const auto last = decode_sampler(0x303, 0x1060000, clamps, 2);
+	assert(last->min_lod == 256 && last->max_lod == 256);
+	assert(last != decode_sampler(0x303, 0x1060000, clamps, 3));
+	assert(!decode_sampler(0x303, 0x1060000, 1u << 19, 2) && !decode_sampler(0x303, 0x1060000, clamps, 0));
+}
+
+void test_mips()
+{
+	constexpr image_key padded{base, 24, 5, 3, linear.format, false, 3};
+	constexpr auto chain = padded.layout();
+	static_assert(chain.levels[1].width == 2 && chain.levels[1].height == 1 && chain.levels[1].pitch == 24);
+	static_assert(chain.levels[1].source_offset == 72 && chain.levels[2].source_offset == 96);
+	static_assert(chain.levels[1].decoded_offset == 60 && chain.levels[2].decoded_offset == 68);
+	static_assert(padded.source_bytes() == 100 && padded.decoded_bytes() == 72 && padded.end() == base + 100);
+	static_assert(padded.valid(100) && !padded.valid(99));
+	static_assert(!image_key{base, 24, 5, 3, linear.format, false, 4}.valid(256));
+	static_assert(!image_key{base, 24, 5, 3, linear.format, false, 0}.valid(256));
+	static_assert(!image_key{base, 16384, 4096, 2048, linear.format, false, 2}.valid(mtl::scanout::max_local_bytes));
+	static_assert(!image_key{base, 16384, 1, 2048, linear.format, false, 2}.valid(mtl::scanout::max_local_bytes));
+	std::array<u8, 100> source{};
+	std::array<u8, 72> output{};
+	source[72] = 11;
+	source[79] = 22;
+	source[97] = 33;
+	assert(decode_bgra(padded, source, output) && output[63] == 11 && output[64] == 22 && output[70] == 33);
+	assert(!decode_bgra(padded, std::span(source).first(99), output));
+	assert(!decode_bgra(padded, source, std::span(output).first(71)));
+	constexpr image_key packed{base, 32, 8, 4, linear.format, true, 4};
+	static_assert(packed.layout().levels[1].pitch == 16 && packed.layout().levels[3].source_offset == 168);
+	std::array<u8, 172> morton{}, decoded{};
+	morton[128 + 2 * 4] = 34;
+	morton[171] = 56;
+	assert(decode_bgra(packed, morton, decoded) && decoded[147] == 34 && decoded[168] == 56);
+	for (u8 format : {CELL_GCM_TEXTURE_COMPRESSED_DXT1, CELL_GCM_TEXTURE_COMPRESSED_DXT23, CELL_GCM_TEXTURE_COMPRESSED_DXT45})
+	for (bool tight : {false, true})
+	{
+		const u32 block = format == CELL_GCM_TEXTURE_COMPRESSED_DXT1 ? 8 : 16;
+		const image_key image{base, block * (tight ? 4u : 5u), 16, 8, format, tight, 2};
+		const auto layout = image.layout();
+		assert(image.level_limit() == 2 && layout.levels[1].source_offset == 2 * image.pitch);
+		assert(layout.levels[1].pitch == (tight ? 2 * block : image.pitch) && image.source_bytes() == 2 * (image.pitch + block));
+		std::array<u8, 192> blocks{};
+		std::array<u8, 640> colors{};
+		blocks[2 * image.pitch + block - 8] = 31;
+		assert(decode_bgra(image, blocks, colors) && colors[512] == 255 && colors[528] == 0 && colors[0] == 0);
+	}
+	assert((!image_key{base, 24, 12, 8, CELL_GCM_TEXTURE_COMPRESSED_DXT1, true, 2}.valid(64)));
+	cache<int> images;
+	int uploads = 0;
+	const auto load = [&]() { return get_or_upload(images, padded, source, [&](auto, auto) { return std::pair{++uploads, 72}; }); };
+	assert(load() == 1 && load() == 1);
+	auto single = padded;
+	single.levels = 1;
+	assert(!images.find(single));
+	++source.back();
+	assert(load() == 2);
+	images.invalidate(base + 99, base + 100);
+	assert(load() == 3);
 }
 
 void test_argb()
@@ -709,6 +970,7 @@ int main()
 {
 	test_registers();
 	test_samplers();
+	test_mips();
 	test_argb();
 	test_dxt();
 	test_cache();
@@ -887,6 +1149,20 @@ fragment Colors rsx_fragment(Varyings values [[stage_in]], constant float4* cons
 	config.texcoord_2d = 1;
 	rejected(config, fragment(RSX_FP_OPCODE_TXP));
 	assert(program(config, fragment(RSX_FP_OPCODE_TXP, 4, fin & ~(3u << 15))).translate().error.empty());
+	for (u32 opcode : {RSX_FP_OPCODE_TXL, RSX_FP_OPCODE_TXB})
+	{
+		auto code = fragment(opcode, 4, fin, fc);
+		rejected(config, code);
+		append(code, {0, 0, 0, 0});
+		const auto result = program(config, code).translate();
+		assert(result.error.empty() && result.layout.texture_samplers == (1 << 5) && result.layout.constant_offsets == words{16});
+		const std::string modifier = opcode == RSX_FP_OPCODE_TXL ? "level" : "bias";
+		assert(result.source.find("tex5.sample(samp5, (values.v4).xy, " + modifier + "((constants[0]).x))") != std::string::npos);
+		rejected({stage::fragment, 0, fp.fragment_control}, code);
+		rejected(config, fragment(opcode, 4, fin, fin | (2u << 9)));
+		rejected(config, fragment(opcode, 4, fin, 0));
+		assert(program(config, fragment(opcode, 4, fin, fin | (1u << 9))).translate().error.empty());
+	}
 	const auto& plain = cache.get({fp, fragment(RSX_FP_OPCODE_MOV)}, [](stage, const std::string&, std::string&) { return 1; });
 	const auto pair = mtl::prepare_pipeline(vs, plain, bound);
 	assert(pair && pair->vertex_shader == vs.id && pair->fragment_shader == plain.id && plain.id != fs.id);
@@ -922,7 +1198,8 @@ void test_instructions()
 	}
 	for (u32 opcode = 1; opcode < 128; ++opcode)
 	{
-		const bool accepted = opcode <= 6 || opcode == 8 || opcode == 9 || opcode == 16 || opcode == 17 || opcode == 23 || opcode == 24;
+		const bool accepted = opcode <= 6 || opcode == 8 || opcode == 9 || opcode == 16 || opcode == 17 || opcode == 23 || opcode == 24 ||
+			opcode == RSX_FP_OPCODE_TXL || opcode == RSX_FP_OPCODE_TXB;
 		assert(program(fp, fragment(opcode)).translate().error.empty() == accepted);
 	}
 	auto matrix = vertex(RSX_VEC_OPCODE_NOP);
@@ -1054,6 +1331,9 @@ class MetalLogic(unittest.TestCase):
 
     def test_geometry_upload_and_draw_state(self):
         self.run_driver(DRAW_DRIVER, standard="gnu++20")
+
+    def test_surface_writeback_and_guest_blit(self):
+        self.run_driver(TRANSFER_DRIVER)
 
     def test_texture_decode_sampler_and_cache(self):
         self.run_driver(TEXTURE_DRIVER, standard="gnu++20")
