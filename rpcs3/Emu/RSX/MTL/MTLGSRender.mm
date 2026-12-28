@@ -104,6 +104,7 @@ kernel void fit_scanout(texture2d<float, access::read> image [[texture(0)]],
 		descriptor.normalizedCoordinates = YES;
 		descriptor.sAddressMode = wrap(key.wrap_s);
 		descriptor.tAddressMode = wrap(key.wrap_t);
+		descriptor.rAddressMode = wrap(key.wrap_r);
 		descriptor.minFilter = key.min_linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
 		descriptor.magFilter = key.mag_linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
 		descriptor.maxAnisotropy = key.anisotropy;
@@ -120,22 +121,34 @@ kernel void fit_scanout(texture2d<float, access::read> image [[texture(0)]],
 
 	id<MTLTexture> make_sampled_texture(id<MTLDevice> device, const mtl::texture::image_key& image, std::span<const u8> source)
 	{
+		using enum rsx::texture_dimension_extended;
 		const auto chain = image.layout();
 		std::unique_ptr<u8[]> pixels(new (std::nothrow) u8[chain.decoded_bytes]);
 		if (!pixels || !mtl::texture::decode_bgra(image, source, {pixels.get(), chain.decoded_bytes})) return nil;
-		MTLTextureDescriptor* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-			width:image.width height:image.height mipmapped:NO];
+		MTLTextureDescriptor* descriptor = [MTLTextureDescriptor new];
 		if (!descriptor) return nil;
+		switch (image.dimension)
+		{
+		case texture_dimension_2d: descriptor.textureType = MTLTextureType2D; break;
+		case texture_dimension_cubemap: descriptor.textureType = MTLTextureTypeCube; break;
+		case texture_dimension_3d: descriptor.textureType = MTLTextureType3D; break;
+		default: return nil;
+		}
+		descriptor.pixelFormat = MTLPixelFormatBGRA8Unorm;
+		descriptor.width = image.width;
+		descriptor.height = image.height;
+		descriptor.depth = image.depth;
 		descriptor.mipmapLevelCount = image.levels;
 		descriptor.storageMode = MTLStorageModeShared;
 		descriptor.usage = MTLTextureUsageShaderRead;
 		id<MTLTexture> texture = [device newTextureWithDescriptor:descriptor];
 		if (!texture) return nil;
+		for (u32 face = 0; face < image.faces(); ++face)
 		for (u32 index = 0; index < image.levels; ++index)
 		{
-			const auto& level = chain.levels[index];
-			[texture replaceRegion:MTLRegionMake2D(0, 0, level.width, level.height) mipmapLevel:index
-				withBytes:pixels.get() + level.decoded_offset bytesPerRow:level.width * 4];
+			const auto level = chain.subresource(face, index);
+			[texture replaceRegion:MTLRegionMake3D(0, 0, 0, level.width, level.height, level.depth) mipmapLevel:index slice:face
+				withBytes:pixels.get() + level.decoded_offset bytesPerRow:level.upload_row_bytes() bytesPerImage:level.upload_image_bytes()];
 		}
 		return texture;
 	}
@@ -540,19 +553,18 @@ struct MTLGSRender::metal_state
 			return {library, function};
 		};
 
-		u16 supported = 0;
+		const state vp{stage::vertex, regs.vertex_attrib_output_mask()};
+		state fp{stage::fragment, 0, regs.shader_control() & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS |
+			CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL), regs.texcoord_control_mask()};
 		const u32 aniso_override = g_cfg.video.strict_rendering_mode ? 0 : g_cfg.video.anisotropic_level_override.get();
 		for (u32 index = 0; index < draw.units.size(); ++index)
 		{
 			if (const auto binding = mtl::texture::describe(regs, index, local_size, aniso_override))
 			{
 				draw.units[index].binding = *binding;
-				supported |= 1u << index;
+				fp.textures[index] = binding->image.dimension;
 			}
 		}
-		const state vp{stage::vertex, regs.vertex_attrib_output_mask()};
-		const state fp{stage::fragment, 0, regs.shader_control() & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS |
-			CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL), supported, regs.texcoord_control_mask()};
 		const auto& vertex = functions.get({vp, std::span(regs.transform_program).subspan(start * 4)}, compile);
 		const auto& fragment = functions.get({fp, words}, compile);
 		if (!vertex.resource) return skip_draw(vertex.error.c_str());

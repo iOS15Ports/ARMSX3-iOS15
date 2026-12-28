@@ -710,6 +710,7 @@ TEXTURE_DRIVER = r"""
 #include <cassert>
 #include <cstdlib>
 #include <set>
+#include <vector>
 
 namespace utils { u64 _get_main_tid() { return 0; } }
 namespace logs { registerer::registerer(channel&) {} }
@@ -739,7 +740,7 @@ void test_registers()
 	assert(!describe(regs, 0, 20) && !describe(regs, 16, 20));
 	assert(!describe(regs, unit, 19) && !describe(regs, unit, ~0u));
 	for (const auto& [reg, bits] : std::array<std::pair<u32, u32>, 20>{{
-		{NV4097_SET_TEXTURE_FORMAT, 3}, {NV4097_SET_TEXTURE_FORMAT, 4}, {NV4097_SET_TEXTURE_FORMAT, 8},
+		{NV4097_SET_TEXTURE_FORMAT, 3}, {NV4097_SET_TEXTURE_FORMAT, 0x14}, {NV4097_SET_TEXTURE_FORMAT, 8},
 		{NV4097_SET_TEXTURE_FORMAT, 16}, {NV4097_SET_TEXTURE_FORMAT, 0x4000}, {NV4097_SET_TEXTURE_FORMAT, 0x10000},
 		{NV4097_SET_TEXTURE_CONTROL0, 1u << 31}, {NV4097_SET_TEXTURE_CONTROL0, 4},
 		{NV4097_SET_TEXTURE_ADDRESS, 16}, {NV4097_SET_TEXTURE_CONTROL0, 0xd00u << 19},
@@ -794,6 +795,74 @@ void test_registers()
 		const u32 tight = format == 0x81 ? 2 : format == 0x85 || format == 0x86 || format == 0x9e ? 8 :
 			format == 0x87 || format == 0x88 ? 16 : 4;
 		assert(result->image.format == format && result->image.swizzled == !layout && result->image.pitch == (layout ? 32 : tight));
+		raw[NV4097_SET_TEXTURE_FORMAT + offset] |= 4;
+		const auto cube = describe(regs, unit, 1024);
+		assert(cube && cube->image.dimension == texture_dimension_cubemap);
+		raw[NV4097_SET_TEXTURE_FORMAT + offset] ^= 0x14;
+		raw[NV4097_SET_TEXTURE_CONTROL3 + unit] |= 2 << 20;
+		const auto volume = describe(regs, unit, 1024);
+		assert(bool(volume) == ((format < 0x86 || format > 0x88) && format != 0x8d && format != 0x8e));
+	}
+}
+
+void test_dimensions()
+{
+	rsx::rsx_state regs;
+	auto& raw = regs.registers;
+	raw.fill(0);
+	constexpr u32 unit = 11, offset = unit * 8;
+	auto& format = raw[NV4097_SET_TEXTURE_FORMAT + offset];
+	auto& address = raw[NV4097_SET_TEXTURE_ADDRESS + offset];
+	auto& control3 = raw[NV4097_SET_TEXTURE_CONTROL3 + unit];
+	raw[NV4097_SET_TEXTURE_OFFSET + offset] = 128;
+	raw[NV4097_SET_TEXTURE_IMAGE_RECT + offset] = 0x20002;
+	raw[NV4097_SET_TEXTURE_CONTROL0 + offset] = 0x80060040;
+	raw[NV4097_SET_TEXTURE_CONTROL1 + offset] = 0xaa6c;
+	raw[NV4097_SET_TEXTURE_FILTER + offset] = 0x02060000;
+	control3 = (3 << 20) | 12;
+	address = 0x010203;
+	for (u32 mode = 0; mode < 256; ++mode)
+	{
+		format = 0xffffa500 | mode;
+		const auto result = describe(regs, unit, 1024);
+		assert(bool(result) == (mode == 0x29 || mode == 0x2d || mode == 0x39));
+		if (!result) continue;
+		const auto& image = result->image;
+		assert(image.dimension == (mode == 0x29 ? texture_dimension_2d : mode == 0x2d ? texture_dimension_cubemap : texture_dimension_3d));
+		assert(image.depth == (mode == 0x39 ? 3 : 1) && image.faces() == (mode == 0x2d ? 6 : 1));
+		assert(image.pitch == 12 && image.levels == 2 && image.address == base + 128);
+		const u32 bytes = mode == 0x29 ? 28 : mode == 0x2d ? 208 : 76;
+		assert(image.source_bytes() == bytes && describe(regs, unit, 128 + bytes) && !describe(regs, unit, 127 + bytes));
+		assert((result->remap == channel_map{2, 1, 0, 3} && result->sampler.anisotropy == 8));
+		assert(result->sampler.mip == mip_filter::linear && result->sampler.max_lod == 256);
+		std::set<sampler_key> keys;
+		for (u32 wrap = 0; wrap < 16; ++wrap)
+		{
+			address = (wrap << 16) | 0x203;
+			const auto changed = describe(regs, unit, 1024, 6);
+			assert(bool(changed) == (mode == 0x29 || (wrap >= 1 && wrap <= 3) || wrap == 5));
+			if (!changed) continue;
+			assert(changed->image == image && changed->sampler.anisotropy == 6);
+			assert(static_cast<u32>(changed->sampler.wrap_r) == (mode == 0x29 || wrap == 5 ? 3 : wrap));
+			keys.insert(changed->sampler);
+		}
+		assert(keys.size() == (mode == 0x29 ? 1 : 3));
+		address = 0x010203;
+	}
+	format = 0x0002852d;
+	control3 = 0xffffffff;
+	const auto cube = describe(regs, unit, 128 + 660);
+	assert(cube && cube->image.pitch == 8 && cube->image.depth == 1 && !describe(regs, unit, 128 + 659));
+	raw[NV4097_SET_TEXTURE_IMAGE_RECT + offset] = 0x20001;
+	assert(!describe(regs, unit, 1024));
+	format = 0xffff8539;
+	control3 = 8 << 20;
+	const auto deep = describe(regs, unit, 1024);
+	assert(deep && deep->image.depth == 8 && deep->image.levels == 2 && deep->image.layout().levels[1].depth == 4);
+	for (u32 depth : {0, 3, 2049, 4095})
+	{
+		control3 = depth << 20;
+		assert(!describe(regs, unit, mtl::scanout::max_local_bytes));
 	}
 }
 
@@ -917,6 +986,111 @@ void test_mips()
 	assert(load() == 3);
 }
 
+void test_cube_faces()
+{
+	constexpr auto cube = texture_dimension_cubemap;
+	constexpr image_key pitched{base, 12, 2, 2, linear.format, false, 2, cube};
+	constexpr image_key packed{base, 8, 2, 2, linear.format, true, 2, cube};
+	static_assert(pitched.valid(208) && !pitched.valid(207) && pitched.decoded_bytes() == 120);
+	static_assert(packed.valid(660) && !packed.valid(659) && packed.decoded_bytes() == 120);
+	static_assert(!image_key{base + 4, 12, 2, 2, linear.format, false, 1, cube}.valid(1024));
+	static_assert(!image_key{base, 12, 2, 2, linear.format, false, 1, cube, 2}.valid(1024));
+	static_assert(!image_key{base, 2048, 2048, 2048, CELL_GCM_TEXTURE_B8, true, 1, cube}.valid(mtl::scanout::max_local_bytes));
+	static_assert(!image_key{base, 16384, 512, 512, CELL_GCM_TEXTURE_B8, false, 1, cube}.valid(mtl::scanout::max_local_bytes));
+	static_assert(image_key{base, 16, 8, 8, CELL_GCM_TEXTURE_R5G6B5, true, 1, cube}.source_bytes() == 768);
+	static_assert(image_key{base, 32, 8, 8, linear.format, true, 4, cube}.source_bytes() == 5 * 384 + 340);
+	for (const auto& image : {pitched, packed})
+	{
+		const u32 stride = image.swizzled ? 128 : 36;
+		const u32 mip = image.swizzled ? 16 : 24;
+		const auto layout = image.layout();
+		assert(layout.source_face_stride == stride && layout.decoded_face_stride == 20);
+		std::vector<u8> source(image.source_bytes(), 0xcd), output(120), expected(120);
+		for (u32 face = 0; face < 6; ++face)
+		{
+			assert(layout.subresource(face, 0).source_offset == face * stride);
+			assert(layout.subresource(face, 0).upload_row_bytes() == 8 && !layout.subresource(face, 0).upload_image_bytes());
+			assert(layout.subresource(face, 1).source_offset == face * stride + mip);
+			assert(layout.subresource(face, 1).decoded_offset == face * 20 + 16);
+			for (u32 pixel = 0; pixel < 5; ++pixel)
+			{
+				const u32 offset = face * stride + (pixel == 4 ? mip : pixel / 2 * image.pitch + pixel % 2 * 4);
+				const u32 dst = face * 20 + pixel * 4;
+				for (u32 lane = 0; lane < 4; ++lane)
+					source[offset + lane] = expected[dst + 3 - lane] = dst + lane;
+			}
+		}
+		assert(decode_bgra(image, source, output) && output == expected);
+		assert(!decode_bgra(image, std::span(source).first(source.size() - 1), output));
+		assert(!decode_bgra(image, source, std::span(output).first(119)));
+		cache<int> images;
+		int uploads = 0;
+		const auto load = [&]() { return get_or_upload(images, image, source, [&](auto, auto) { return std::pair{++uploads, 120}; }); };
+		assert(load() == 1 && load() == 1);
+		++source.back();
+		assert(load() == 2 && images.overlaps(image.end() - 1, 1) && !images.overlaps(image.end(), 1));
+		images.invalidate(image.end() - 1, image.end());
+		assert(!images.find(image));
+	}
+	constexpr image_key dxt{base, 16, 8, 8, CELL_GCM_TEXTURE_COMPRESSED_DXT1, true, 2, cube};
+	static_assert(dxt.source_bytes() == 680 && dxt.decoded_bytes() == 1920);
+	std::array<u8, 680> blocks{};
+	std::array<u8, 1920> pixels{};
+	blocks[128 + 24] = blocks[640 + 32] = 31;
+	assert(decode_bgra(dxt, blocks, pixels));
+	assert(pixels[320 + (4 * 8 + 4) * 4] == 255 && pixels[320 + 256] == 0 && pixels[1856] == 255);
+}
+
+void test_volumes()
+{
+	constexpr auto volume = texture_dimension_3d;
+	constexpr image_key image{base, 24, 5, 3, linear.format, false, 3, volume, 5};
+	constexpr auto chain = image.layout();
+	static_assert(image.valid(412) && !image.valid(411) && image.decoded_bytes() == 320);
+	static_assert(chain.levels[1].depth == 2 && chain.levels[1].source_offset == 360 && chain.levels[1].decoded_offset == 300);
+	static_assert(chain.levels[2].depth == 1 && chain.levels[2].source_offset == 408 && chain.levels[2].decoded_offset == 316);
+	static_assert(chain.levels[0].upload_row_bytes() == 20 && chain.levels[0].upload_image_bytes() == 60);
+	static_assert(chain.levels[1].upload_row_bytes() == 8 && chain.levels[1].upload_image_bytes() == 8);
+	static_assert(chain.levels[2].upload_row_bytes() == 4 && !chain.levels[2].upload_image_bytes());
+	static_assert(!image_key{base, 20, 5, 3, linear.format, true, 1, volume, 4}.valid(1024));
+	static_assert(!image_key{base, 4, 1, 1, linear.format, false, 1, texture_dimension_2d, 2}.valid(1024));
+	static_assert(!image_key{base, 4, 1, 1, linear.format, false, 1, texture_dimension_1d}.valid(1024));
+	static_assert(!image_key{base, 2049, 2049, 1, CELL_GCM_TEXTURE_B8, false, 1, volume, 1}.valid(4096));
+	static_assert(!image_key{base, 1, 1, 2049, CELL_GCM_TEXTURE_B8, false, 1, volume, 1}.valid(4096));
+	static_assert(image_key{base, 1, 1, 1, CELL_GCM_TEXTURE_B8, true, 1, volume, 2048}.valid(2048));
+	static_assert(!image_key{base, 256, 256, 256, CELL_GCM_TEXTURE_B8, false, 1, volume, 129}.valid(mtl::scanout::max_local_bytes));
+	static_assert(!image_key{base, 16384, 1, 2, CELL_GCM_TEXTURE_B8, false, 1, volume, 1025}.valid(mtl::scanout::max_local_bytes));
+	std::array<u8, 412> source{};
+	std::array<u8, 320> output{}, expected{};
+	source.fill(0xcd);
+	u32 dst = 0;
+	for (u32 row = 0; row < 18; ++row)
+	for (u32 column = 0; column < (row < 15 ? 5u : row < 17 ? 2u : 1u); ++column)
+	{
+		for (u32 lane = 0; lane < 4; ++lane)
+			source[row * 24 + column * 4 + lane] = expected[dst + 3 - lane] = row + column * 32 + lane;
+		dst += 4;
+	}
+	assert(decode_bgra(image, source, output) && output == expected);
+	assert(!decode_bgra(image, std::span(source).first(411), output));
+	assert(!decode_bgra(image, source, std::span(output).first(319)));
+	cache<int> images;
+	int uploads = 0;
+	const auto load = [&](image_key key)
+	{
+		return get_or_upload(images, key, std::span(source).first(key.source_bytes()), [&](auto, auto) { return std::pair{++uploads, 0}; });
+	};
+	auto thin = linear;
+	thin.dimension = volume;
+	assert(load(linear) == 1 && load(thin) == 2 && !images.find(linear));
+	thin.depth = 2;
+	assert(load(thin) == 3 && load(image) == 4 && load(image) == 4);
+	++source.back();
+	assert(load(image) == 5);
+	images.invalidate(base + 359, base + 360);
+	assert(!images.find(image));
+}
+
 void test_argb()
 {
 	const u8 source[] = {1,2,3,4, 5,6,7,8, 99,99,99,99, 9,10,11,12, 0,14,15,16};
@@ -1000,46 +1174,51 @@ void test_color_formats()
 void test_morton_mips()
 {
 	for (u8 format : {CELL_GCM_TEXTURE_B8, CELL_GCM_TEXTURE_R5G6B5, CELL_GCM_TEXTURE_A8R8G8B8})
-	for (u16 width : {1, 3, 4, 6, 8, 12, 24})
-	for (u16 height : {1, 3, 4, 6, 8, 12, 24})
+	for (u16 width : {1, 2, 3, 4, 6, 8, 12, 16, 24})
+	for (u16 height : {1, 2, 3, 4, 6, 8, 12, 16, 24})
+	for (u16 depth : {1, 2, 4, 8, 16})
 	{
 		const u32 bytes = format == CELL_GCM_TEXTURE_B8 ? 1 : format == CELL_GCM_TEXTURE_R5G6B5 ? 2 : 4;
-		image_key image{base, width * bytes, width, height, format, true};
-		image.levels = std::bit_width(std::max(width, height));
+		const auto levels = static_cast<u16>(std::bit_width(std::max(width, height)));
+		const image_key image{base, width * bytes, width, height, format, true, levels,
+			depth == 1 ? texture_dimension_2d : texture_dimension_3d, depth};
 		const u32 side = std::min(width, height);
-		if (!std::has_single_bit(side) || std::max(width, height) % side)
+		if (!std::has_single_bit(side) || std::max(width, height) % side || (depth > 1 && !std::has_single_bit(std::max(width, height))))
 		{
-			assert(!image.valid(4096));
+			assert(!image.valid(mtl::scanout::max_local_bytes));
 			continue;
 		}
-		std::array<u8, 4096> input{}, expected{}, decoded{};
+		std::vector<u8> input(image.source_bytes()), expected(image.decoded_bytes()), decoded(image.decoded_bytes());
 		u32 count = 0;
 		for (u32 level = 0; level < image.levels; ++level)
 		{
-			const u32 wide = std::max(1, width >> level), high = std::max(1, height >> level);
+			const u32 wide = std::max(1, width >> level), high = std::max(1, height >> level), deep = std::max(1, depth >> level);
 			const auto layout = image.layout().levels[level];
 			assert(layout.source_offset == count * bytes && layout.pitch == wide * bytes && layout.decoded_offset == count * 4);
+			assert(layout.width == wide && layout.height == high && layout.depth == deep);
+			for (u32 slice = 0; slice < deep; ++slice)
 			for (u32 row = 0; row < high; ++row)
 			for (u32 column = 0; column < wide; ++column)
 			{
 				u32 index = 0, shift = 0;
-				for (u32 bit = 1; bit < std::max(wide, high); bit *= 2)
+				for (u32 bit = 1; bit < std::max({wide, high, deep}); bit *= 2)
 				{
 					if (bit < wide) index |= !!(column & bit) << shift++;
 					if (bit < high) index |= !!(row & bit) << shift++;
+					if (bit < deep) index |= !!(slice & bit) << shift++;
 				}
-				assert(index < wide * high);
-				const u32 output = count + row * wide + column;
-				const u8 value = (output + 1) % 32;
+				assert(index < wide * high * deep);
+				const u32 output = count + (slice * high + row) * wide + column;
+				const u8 value = (output + 1) % 31;
 				input[(count + index + 1) * bytes - 1] = value;
 				expected[output * 4] = bytes == 2 ? (value * 255 + 15) / 31 : value;
 				if (bytes == 1) expected[output * 4 + 1] = expected[output * 4 + 2] = value;
 				if (bytes != 4) expected[output * 4 + 3] = 255;
 			}
-			count += wide * high;
+			count += wide * high * deep;
 		}
-		assert(image.valid(count * bytes) && !image.valid(count * bytes - 1));
-		assert(decode_bgra(image, std::span(input).first(count * bytes), decoded) && decoded == expected);
+		assert(image.valid(count * bytes) && !image.valid(count * bytes - 1) && image.decoded_bytes() == count * 4);
+		assert(decode_bgra(image, input, decoded) && decoded == expected);
 	}
 }
 
@@ -1149,9 +1328,12 @@ void test_cache()
 int main()
 {
 	test_registers();
+	test_dimensions();
 	test_remaps();
 	test_samplers();
 	test_mips();
+	test_cube_faces();
+	test_volumes();
 	test_argb();
 	test_color_formats();
 	test_morton_mips();
@@ -1172,9 +1354,15 @@ SHADER_DRIVER = r"""
 namespace utils { u64 _get_main_tid() { return 0; } }
 
 using namespace mtl::shader;
+using enum rsx::texture_dimension_extended;
 using words = std::vector<u32>;
 constexpr state vp{stage::vertex, CELL_GCM_ATTRIB_OUTPUT_MASK_TEX0};
-constexpr state fp{stage::fragment, 0, CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS, 1 << 5};
+constexpr state fp = []
+{
+	state config{stage::fragment, 0, CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS};
+	config.textures[5] = texture_dimension_2d;
+	return config;
+}();
 constexpr u32 vin = 0x1b02, vc = 0x1b03, fin = 0x1c801, fc = 0x1c802;
 
 words vertex(u32 op, u32 dst = 0, u32 attr = 0, u32 first = vin, u32 second = vin, u32 third = vin)
@@ -1286,10 +1474,10 @@ fragment Colors rsx_fragment(Varyings values [[stage_in]], constant float4* cons
 }
 )msl");
 	auto config = fp;
-	config.textures_2d = 0;
+	config.textures = {};
 	rejected(config, sample);
 	assert(program(config, sample).hash() != fragment_key.hash());
-	config.textures_2d = 0xffff;
+	config.textures.fill(texture_dimension_2d);
 	assert(program(config, sample) == fragment_key);
 	config.texcoord_2d = 1;
 	assert(program(config, sample).translate().error.empty());
@@ -1324,7 +1512,8 @@ fragment Colors rsx_fragment(Varyings values [[stage_in]], constant float4* cons
 	project[0] ^= guest((5 ^ 15) << 17);
 	append(both, project);
 	config = fp;
-	config.textures_2d = 0x8001;
+	config.textures = {};
+	config.textures[0] = config.textures[15] = texture_dimension_2d;
 	const auto& multi = cache.get({config, both}, [](stage, const std::string& source, std::string&)
 	{
 		assert(source.find("tex0 [[texture(0)]], sampler samp0 [[sampler(0)]]") != std::string::npos);
@@ -1335,7 +1524,7 @@ fragment Colors rsx_fragment(Varyings values [[stage_in]], constant float4* cons
 	});
 	assert(multi.layout.texture_samplers == 0x8001 && mtl::prepare_pipeline(vs, multi, bound, 0x8001));
 	assert(!mtl::prepare_pipeline(vs, multi, bound, 1) && !mtl::prepare_pipeline(vs, multi, bound, 0x8000));
-	config.textures_2d = 1;
+	config.textures[15] = {};
 	rejected(config, both);
 	config = fp;
 	config.texcoord_2d = 1;
@@ -1392,10 +1581,10 @@ void test_gradients()
 	assert(result.source.find("rsx_remap(tex5.sample(samp5, (values.v4).xy, gradient2d((fabs(constants[0])).xy, ((-values.v4.yxzw)).xy)), remaps[5])") != std::string::npos);
 	code.back() = 0xffffffff;
 	assert(program(config, code) == key);
-	config.textures_2d = 0;
+	config.textures = {};
 	assert(program(config, code).hash() != key.hash());
 	rejected(config, code);
-	config.textures_2d = 1 << 5;
+	config.textures[5] = texture_dimension_2d;
 	for (u32 operand : {1, 2, 3})
 	{
 		auto bad = fragment(RSX_FP_OPCODE_TXD);
@@ -1417,6 +1606,94 @@ void test_gradients()
 	rejected(config, literal);
 	append(literal, {1, 2, 3, 4});
 	assert(program(config, literal).translate().layout.constant_offsets == words{16});
+}
+
+void test_typed_sampling()
+{
+	function_cache<int> cache;
+	int compiles = 0;
+	const auto compile = [&](stage, const std::string&, std::string&) { return ++compiles; };
+	const auto sample = fragment(RSX_FP_OPCODE_TEX);
+	const auto& flat = cache.get({fp, sample}, compile);
+	assert(flat.resource == 1);
+	for (const auto dimension : {texture_dimension_cubemap, texture_dimension_3d})
+	{
+		auto config = fp;
+		config.textures[5] = dimension;
+		const auto& typed = cache.get({config, sample}, compile);
+		assert(typed.resource && typed.id != flat.id && typed.key.hash() != flat.key.hash());
+		config.textures[15] = texture_dimension_cubemap;
+		assert(&cache.get({config, sample}, compile) == &typed);
+		const std::string suffix = dimension == texture_dimension_cubemap ? "cube" : "3d";
+		for (u32 opcode : {RSX_FP_OPCODE_TEX, RSX_FP_OPCODE_TXP, RSX_FP_OPCODE_TXL, RSX_FP_OPCODE_TXB, RSX_FP_OPCODE_TXD})
+		{
+			const auto result = program(config, fragment(opcode)).translate();
+			assert(result.error.empty() && result.layout.texture_samplers == 1 << 5);
+			assert(result.source.find("texture" + suffix + "<float> tex5 [[texture(5)]], sampler samp5 [[sampler(5)]]") != std::string::npos);
+			assert(result.source.find("tex15") == std::string::npos);
+			std::string coords = "(values.v4).xyz";
+			if (opcode == RSX_FP_OPCODE_TXP) coords += " / (values.v4).w";
+			if (opcode == RSX_FP_OPCODE_TXL) coords += ", level((values.v4).x)";
+			if (opcode == RSX_FP_OPCODE_TXB) coords += ", bias((values.v4).x)";
+			if (opcode == RSX_FP_OPCODE_TXD) coords += ", gradient" + suffix + "((values.v4).xyz, (values.v4).xyz)";
+			assert(result.source.find("r0 = rsx_remap(tex5.sample(samp5, " + coords + "), remaps[5]);") != std::string::npos);
+		}
+		auto literal = fragment(RSX_FP_OPCODE_TXD, 4, fin, fc | (1u << 18), (fin ^ (2u << 9) ^ (2u << 13)) | (1u << 17));
+		rejected(config, literal);
+		append(literal, {1, 2, 3, 4});
+		const auto result = program(config, literal).translate();
+		assert(result.layout.constant_offsets == words{16});
+		assert(result.source.find("gradient" + suffix + "((fabs(constants[0])).xyz, ((-values.v4.zyxw)).xyz)") != std::string::npos);
+		auto partial = fragment(RSX_FP_OPCODE_MOV, 1);
+		partial[0] ^= guest(3 | 0x1800);
+		constexpr u32 temp = 0x1c804;
+		for (u32 operand : {1, 2, 3})
+		{
+			auto code = partial;
+			auto gradient = fragment(RSX_FP_OPCODE_TXD);
+			gradient[operand] = guest(temp | (operand == 1 ? 7u << 18 : 0));
+			append(code, gradient);
+			rejected(config, code);
+			assert(program(fp, code).translate().error.empty());
+			code[4 + operand] &= ~guest(3u << 13);
+			assert(program(config, code).translate().error.empty());
+		}
+		partial[0] |= guest(0x800);
+		append(partial, fragment(RSX_FP_OPCODE_TXP, 4, temp));
+		rejected(config, partial);
+		partial[5] &= ~guest(3u << 15);
+		assert(program(config, partial).translate().error.empty());
+		config.texcoord_2d = 1;
+		rejected(config, sample);
+		const u32 xyxw = fin & ~(3u << 13);
+		assert(program(config, fragment(RSX_FP_OPCODE_TXL, 4, xyxw, fin)).translate().error.empty());
+		rejected(config, fragment(RSX_FP_OPCODE_TXD, 4, xyxw, xyxw, fin));
+		assert(program(config, fragment(RSX_FP_OPCODE_TXD, 4, xyxw, xyxw, xyxw)).translate().error.empty());
+	}
+	assert(compiles == 3 && &cache.get({fp, sample}, compile) == &flat);
+	auto config = fp;
+	config.textures[0] = texture_dimension_cubemap;
+	config.textures[15] = texture_dimension_3d;
+	auto mixed = fragment(RSX_FP_OPCODE_TXD);
+	mixed[0] ^= guest((5 << 17) | 3);
+	auto middle = sample;
+	middle[0] ^= guest(5);
+	append(mixed, middle);
+	auto last = fragment(RSX_FP_OPCODE_TXD);
+	last[0] ^= guest((5 ^ 15) << 17);
+	append(mixed, last);
+	const auto result = program(config, mixed).translate();
+	assert(result.error.empty() && result.layout.texture_samplers == 0x8021);
+	assert(result.source.find("texturecube<float> tex0 [[texture(0)]]") != std::string::npos);
+	assert(result.source.find("texture2d<float> tex5 [[texture(5)]]") != std::string::npos);
+	assert(result.source.find("texture3d<float> tex15 [[texture(15)]]") != std::string::npos);
+	assert(result.source.find("tex0.sample(samp0, (values.v4).xyz, gradientcube(") != std::string::npos);
+	assert(result.source.find("tex5.sample(samp5, (values.v4).xy), remaps[5]") != std::string::npos);
+	assert(result.source.find("tex15.sample(samp15, (values.v4).xyz, gradient3d(") != std::string::npos);
+	config.textures[15] = {};
+	rejected(config, mixed);
+	config.textures[15] = static_cast<rsx::texture_dimension_extended>(255);
+	rejected(config, mixed);
 }
 
 void test_instructions()
@@ -1536,6 +1813,7 @@ int main()
 	test_color_triangle();
 	test_pair();
 	test_gradients();
+	test_typed_sampling();
 	test_instructions();
 	test_rejection();
 	test_eviction();

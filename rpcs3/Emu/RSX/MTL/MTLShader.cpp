@@ -36,7 +36,7 @@ namespace mtl::shader
 		const bool vertex = config.type == stage::vertex;
 		const usz limit = vertex ? rsx::max_vertex_program_instructions * 4 : fragment_bytes / sizeof(u32);
 		words = words.first(std::min(words.size(), limit));
-		u16 textures = 0;
+		m_state.textures = {};
 		u16 coords = 0;
 		u64 hash = rpcs3::fnv_seed;
 		for (u32 index = 0; index + 4 <= words.size(); index += 4)
@@ -56,7 +56,10 @@ namespace mtl::shader
 				const OPDEST dst{inst.words[0]};
 				end = dst.end;
 				if (samples_texture(dst.opcode | (SRC1{inst.words[2]}.opcode_hi << 6)))
-					textures |= 1u << dst.tex_num;
+				{
+					m_state.textures[dst.tex_num] = config.textures[dst.tex_num];
+					hash = rpcs3::hash64(hash, static_cast<u8>(config.textures[dst.tex_num]));
+				}
 				if (dst.src_attr_reg_num >= 4)
 					coords |= 1u << (dst.src_attr_reg_num - 4);
 				if (!SRC1{inst.words[2]}.opcode_hi && (SRC0{inst.words[1]}.reg_type == RSX_FP_REGISTER_TYPE_CONSTANT ||
@@ -70,10 +73,9 @@ namespace mtl::shader
 
 			if (end)
 			{
-				m_state.textures_2d &= textures;
 				m_state.texcoord_2d &= coords;
 				const u32 parameters[] = {static_cast<u32>(config.type), config.vertex_output_mask,
-					config.fragment_control, m_state.textures_2d, m_state.texcoord_2d};
+					config.fragment_control, m_state.texcoord_2d};
 				m_hash = rpcs3::hash64(hash, rpcs3::hash_array(parameters));
 				return;
 			}
@@ -115,7 +117,26 @@ namespace mtl::shader
 		using operands = std::array<std::string, 3>;
 		using shuffle = std::array<u32, 4>;
 
-		std::string expression(FP_opcode opcode, const operands& src, u32 unit = 0)
+		struct texture_type
+		{
+			const char* suffix;
+			const char* lanes;
+			u32 mask;
+		};
+
+		constexpr texture_type sampling_type(rsx::texture_dimension_extended dimension)
+		{
+			using enum rsx::texture_dimension_extended;
+			switch (dimension)
+			{
+			case texture_dimension_2d: return {"2d", ".xy", 3};
+			case texture_dimension_cubemap: return {"cube", ".xyz", 7};
+			case texture_dimension_3d: return {"3d", ".xyz", 7};
+			default: return {};
+			}
+		}
+
+		std::string expression(FP_opcode opcode, const operands& src, u32 unit = 0, texture_type texture = {})
 		{
 			switch (opcode)
 			{
@@ -135,9 +156,10 @@ namespace mtl::shader
 			case RSX_FP_OPCODE_TXL:
 			case RSX_FP_OPCODE_TXB:
 			{
-				std::string coords = "(" + src[0] + ").xy";
+				std::string coords = "(" + src[0] + ")" + texture.lanes;
 				if (opcode == RSX_FP_OPCODE_TXP) coords += " / (" + src[0] + ").w";
-				if (opcode == RSX_FP_OPCODE_TXD) coords += ", gradient2d((" + src[1] + ").xy, (" + src[2] + ").xy)";
+				if (opcode == RSX_FP_OPCODE_TXD)
+					coords += std::string(", gradient") + texture.suffix + "((" + src[1] + ")" + texture.lanes + ", (" + src[2] + ")" + texture.lanes + ")";
 				if (opcode == RSX_FP_OPCODE_TXL) coords += ", level((" + src[1] + ").x)";
 				if (opcode == RSX_FP_OPCODE_TXB) coords += ", bias((" + src[1] + ").x)";
 				const auto slot = to_string(unit);
@@ -147,11 +169,11 @@ namespace mtl::shader
 			}
 		}
 
-		u32 read_mask(FP_opcode opcode, u32 mask, const shuffle& swizzle, u32 operand = 0)
+		u32 read_mask(FP_opcode opcode, u32 mask, const shuffle& swizzle, u32 operand = 0, u32 coord_mask = 0)
 		{
 			if (opcode == RSX_FP_OPCODE_DP3) mask = 7;
 			if (opcode == RSX_FP_OPCODE_DP4) mask = 15;
-			if (samples_texture(opcode)) mask = opcode == RSX_FP_OPCODE_TXP ? 11 : 3;
+			if (samples_texture(opcode)) mask = coord_mask | (opcode == RSX_FP_OPCODE_TXP ? 8 : 0);
 			if (operand && (opcode == RSX_FP_OPCODE_TXL || opcode == RSX_FP_OPCODE_TXB)) mask = 1;
 			u32 result = 0;
 			for (u32 lane = 0; lane < 4; ++lane)
@@ -302,9 +324,10 @@ namespace mtl::shader
 				const bool half = !(config.fragment_control & CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS);
 				if (!dst.write_mask || dst.dest_reg >= written.size() || dst.fp16 != half || (dst.prec && !(half && dst.prec == RSX_FP_PRECISION_HALF)))
 					return "unsupported FP destination or precision";
+				const auto texture = sampling_type(config.textures[dst.tex_num]);
 				if (samples_texture(opcode))
 				{
-					if (!(config.textures_2d & (1u << dst.tex_num))) return "unsupported texture unit " + to_string(dst.tex_num);
+					if (!texture.suffix) return "unsupported texture unit " + to_string(dst.tex_num);
 					layout.texture_samplers |= 1u << dst.tex_num;
 				}
 
@@ -314,7 +337,7 @@ namespace mtl::shader
 				{
 					const SRC_Common src{words[arg + 1]};
 					const shuffle swizzle{src.swizzle_x, src.swizzle_y, src.swizzle_z, src.swizzle_w};
-					const u32 lanes = read_mask(op->fragment, dst.write_mask, swizzle, arg);
+					const u32 lanes = read_mask(op->fragment, dst.write_mask, swizzle, arg, texture.mask);
 					switch (src.reg_type)
 					{
 					case RSX_FP_REGISTER_TYPE_TEMP:
@@ -338,15 +361,16 @@ namespace mtl::shader
 					}
 					args[arg] = modify(args[arg], swizzle, absolute[arg], src.neg);
 				}
-				auto value = expression(op->fragment, args, dst.tex_num);
+				auto value = expression(op->fragment, args, dst.tex_num, texture);
 				if (dst.saturate) value = "saturate(" + value + ")";
 				if (half) value = "float4(half4(" + value + "))";
 				write(dst.dest_reg, dst.write_mask, value);
 				return {};
 			}
 
-			std::string source(bool vertex) const
+			std::string source(const state& config) const
 			{
+				const bool vertex = config.type == stage::vertex;
 				std::string code = "#include <metal_stdlib>\nusing namespace metal;\n";
 				std::string parameters;
 				if (layout.vertex_inputs)
@@ -390,12 +414,13 @@ namespace mtl::shader
 					if (!parameters.empty()) parameters += ", ";
 					parameters += "constant uchar4* remaps [[buffer(" + to_string(bindings::fragment_remap_buffer) + ")]]";
 				}
-				for (u32 index = 0; index < 16; ++index)
+				for (u32 index = 0; index < config.textures.size(); ++index)
 				{
 					if (!(layout.texture_samplers & (1u << index))) continue;
 					const auto slot = to_string(index);
 					if (!parameters.empty()) parameters += ", ";
-					parameters += "texture2d<float> tex" + slot + " [[texture(" + slot + ")]], sampler samp" + slot + " [[sampler(" + slot + ")]]";
+					parameters += std::string("texture") + sampling_type(config.textures[index]).suffix + "<float> tex" + slot +
+						" [[texture(" + slot + ")]], sampler samp" + slot + " [[sampler(" + slot + ")]]";
 				}
 				if (vertex)
 				{
@@ -425,6 +450,6 @@ namespace mtl::shader
 		if (vertex && output.position != 15) return {{}, {}, "incomplete position"};
 		if (!vertex && output.written[0] != 15) return {{}, {}, "incomplete color 0"};
 		output.layout.fragment_outputs = vertex ? 0 : 1;
-		return {output.source(vertex), std::move(output.layout), {}};
+		return {output.source(m_state), std::move(output.layout), {}};
 	}
 }

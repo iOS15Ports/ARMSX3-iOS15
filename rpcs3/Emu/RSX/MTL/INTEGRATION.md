@@ -7,7 +7,7 @@ draws are skipped, not handed to Vulkan. Unsupported shaders, textures and
 memory accesses can still leave frames blank, stale or incomplete. There are no
 overlays, screenshot readback or calls into Vulkan/MoltenVK.
 
-## Stage 8 status
+## Stage 9 status
 
 Wired in source; an Apple build and device validation are still required.
 Vulkan remains the iOS default. Choose **Settings → Renderer → Renderer →
@@ -185,14 +185,16 @@ neither instruction variants nor game compatibility.
   uploads the current values, including when both functions and the render
   pipeline were cached. `texture_samplers` is a direct
   mask: unit N uses both `[[texture(N)]]` and `[[sampler(N)]]`, N=0–15.
-  TEX samples normalized XY; TXP samples XY/W after source modifiers and
-  swizzling. Both use `texture2d<float>.sample` with implicit derivatives.
-  TXP needs the projected W lane even if the destination mask only writes X.
-  Like `Program/GLSLCommon.cpp`, TXL and TXB use source 0 XY and **source
-  1 X** for explicit `level()` or derivative `bias()` respectively, after
-  modifiers and swizzle. TXD uses source 0 XY for the coordinates and
-  `gradient2d(source1.xy, source2.xy)` for the X and Y derivatives. All three
-  pairs must be readable after swizzling, even for a partial result mask.
+  Each referenced unit has its own MSL texture type. Use source 0 XY for
+  normalized 2D coordinates, XYZ for cube directions or normalized 3D
+  coordinates. Like `Program/GLSLCommon.cpp` and `RSXFragmentTextureOps.glsl`,
+  TEX samples directly and TXP divides those lanes by W, both with implicit
+  derivatives. TXL and TXB use **source 1 X** for explicit `level()` or
+  derivative `bias()` respectively. TXD uses sources 1 and 2 as the X and Y
+  derivatives, with the same lanes as the coordinates: `gradient2d` (XY),
+  `gradientcube` or `gradient3d` (XYZ). Check every required source lane
+  after swizzling, including both gradients and TXP's W, even for a partial
+  result mask. Apply source modifiers before projection or sampling.
   Remap the sampled RGBA before saturation, half conversion and masked writes.
   Bump, expand, DDX/DDY instructions and vertex sampling remain unsupported.
 - On a miss `newLibraryWithSource` compiles MSL 2.4 synchronously on the RSX
@@ -206,13 +208,28 @@ neither instruction variants nor game compatibility.
 ## Fragment textures and samplers
 
 `MTLTexture.h` validates the raw NV4097 state without throwing on bad enums.
-Only FP-referenced units need to be enabled and supported. Require normalized
-local 2D, no cube or stored border (`BORDER_COLOR` bit set), a nonzero declared
+Only FP-referenced units need to be enabled and supported. Require local
+memory, normalized mode, no stored border (`BORDER_COLOR` bit set), a nonzero declared
 level count, zero FILTER and anisotropy biases, no signed conversion, gamma,
 expansion or alpha kill. Reject main memory, render-target feedback and any
 overlap with a cached GPU surface. No sampling from a placeholder image or
 a previous draw's bindings. These formats are **sampled images**, not new
 render-target, transfer or display formats.
+
+| FORMAT low byte | Guest image | Metal binding | Limits |
+| --- | --- | --- | --- |
+| `0x29` | 2D | `texture2d<float>` | All 15 formats below. 1–4096 per axis. |
+| `0x2D` | 2D + cube bit | `texturecube<float>` | All 15 formats. Six square faces, 1–4096 per side, 128-byte-aligned base. |
+| `0x39` | 3D | `texture3d<float>` | The 10 single-texel formats below. 1–2048 per axis. Pitched NPOT allowed; packed requires power-of-two X, Y and Z. |
+
+`RSXTexture.cpp` takes pitch from CONTROL3 bits 0–19 and depth from bits
+20–31 **only for 3D**. Depth one still needs a 3D binding. Reject zero
+depth, mixed cube/3D, 1D and all other low bytes. No 3D DXT: the core's
+volume path in `Common/TextureUtils.cpp` distinguishes Nvidia VTC from
+planar blocks. Do not assume a slice layout for these or 2×1 volume blocks.
+`Utils/rsx_utils.cpp` checks mapped main-memory IO pages, not consecutive
+effective addresses. Main-memory snapshots still need mapping, tiling,
+reservation and unmap handling; an IO offset is never a local address.
 
 | Guest format | Guest block | Packed (`SZ`) | CPU conversion to BGRA8Unorm, before CONTROL1 |
 | --- | --- | --- | --- |
@@ -233,39 +250,54 @@ render-target, transfer or display formats.
   `Common/TextureUtils.cpp`. In particular, the two shared-channel formats
   are **not** a YUV-to-RGB conversion. Require a complete pair even at an odd
   right edge; discard only its invisible second pixel.
-- Morton is X-bit first as in `Utils/image_utils.hpp`. Accept complete runs
+- Morton is X-bit first as in `Utils/image_utils.hpp`. For 2D and cube faces accept complete runs
   of square tiles: the shorter axis must be a power of two and divide the
   longer one. The low bits interleave inside the square; remaining long-axis
   bits select consecutive squares. This includes all power-of-two rectangles
   and some NPOT images (e.g. 12×4 and 4×12). Each halved level still tiles
   exactly, reaching a single row or column. Reject other shapes rather than
   assuming holes or padding beyond the tight span in `Common/TextureUtils.cpp`.
-- Like `Common/TextureUtils.cpp`, 2D DXT does **not** interleave block
+- For packed volumes, interleave X, Y, Z from the low bits upward, skipping
+  exhausted axes, as in `calculate_z_index`. Build a mask per axis per mip
+  and increment just those bits during decode. Untile the whole level, not
+  independent XY planes. Pitched volumes instead advance by pitch × height
+  per Z plane. Decode into consecutive tightly packed BGRA planes.
+- Like `Common/TextureUtils.cpp`, 2D and cube DXT do **not** interleave block
   addresses or byte-swap endpoints. Round up to whole 4×4 blocks, decode
   with the repo's `3rdparty/bcdec/bcdec.hpp` and clip edge blocks. Packed
   layouts ignore the pitch register. No native BC requirement: the app's
   `ThemeSceneRenderer.supportsBC` checks `supportsBCTextureCompression` only
   from iOS 16.4. Use CPU decode on every device for the iOS 15.5 path.
-- Clamp the declared count as in `RSXTexture.cpp`: up to the 1×1 level for
-  non-DXT formats (at most 13 levels), or until the smaller DXT axis has one block.
+- Clamp the declared count as in `fragment_texture::get_exact_mipmap_count`:
+  up to XY = 1×1 for non-DXT formats (at most 13 levels, even if Z would
+  allow more), or until the smaller DXT axis has one block.
   Retain single-level edge blocks; require power-of-two axes for multi-level
   DXT. Halve each texel axis independently, rounding down to at least one.
   Linear levels retain the register pitch, packed levels recompute tight
-  pitches. Each next level begins after **all** rows of the previous level
-  including final-row padding, with no inter-level alignment. Only the last
-  level can omit final padding. Decode each Morton level independently.
-- Require 1–4096 texels per axis, block-aligned address and pitch, pitch
+  pitches. Each next level begins after **all** rows of all depth planes of
+  the previous level including final-row padding, with no inter-level
+  alignment. Decode each Morton level independently.
+- Use the face-major order from `Common/TextureUtils.cpp`'s subresource
+  walker, not a flat size estimate. Each face contains its entire mip chain.
+  Linear faces follow the last full pitched row. Only packed faces round
+  the next face offset up to 128 bytes (`gcm_enums.h`). No final row or
+  alignment padding is required after the last visible block of the last
+  face. Preserve guest face order as Metal slices 0–5; no CPU flips or
+  seam emulation. Verify face orientation and filtering on device.
+- Require block-aligned address and pitch, pitch
   from one full row through 16 KiB. Bound the local span through the last
   visible block in 64 bits, including intervening padding. Each draw has
   separate 32 MiB source and decoded budgets summed over referenced slots.
   `vm::try_access` snapshots the entire span even on a cache hit. Exact byte
   comparison catches direct guest changes between snapshots; no protection
   against writes racing a copy or made after it without notification.
-- A separate 32-entry, 64 MiB LRU keys by address, base format, width,
-  height, effective pitch, layout and effective level count. Charge the saved source plus the
-  larger of nominal and allocated texture bytes. On a miss, `replaceRegion`
-  fills every declared effective level of a new shared shader-read texture;
-  never generate missing mipmaps or mutate a texture
+- A separate 32-entry, 64 MiB LRU keys by address, base format, dimension,
+  width, height, depth, effective pitch, layout and effective level count.
+  Charge the saved source plus the larger of nominal and allocated texture
+  bytes. On a miss, `replaceRegion` fills each face and mip of a new shared
+  shader-read texture. A 3D mip uses slice zero and a region spanning that
+  mip's depth, with width × 4 bytes per row and width × height × 4 between
+  planes. No generated mipmaps or mutation of a texture
   referenced by an in-flight draw. The reusable guest snapshot, temporary
   decode and resources retained by commands are outside the LRU budget.
   Overlapping replacements and framebuffer binds evict entries. Use the
@@ -281,18 +313,23 @@ render-target, transfer or display formats.
   indexed by the original unit. The MSL helper remaps the filtered sample.
   Two units can use different remaps of one upload without new shader keys,
   image views, duplicated textures or changes to in-flight draws.
-- Cache up to 128 sampler states by S/T wrap, independent min/mag filters,
+- Cache up to 128 sampler states by S/T/R wrap, independent min/mag filters,
   mip filter, effective LOD clamps and maximum anisotropy. CONTROL0 bits 4–6
   select 1/2/4/6/8/10/12/16× for `MTLSamplerDescriptor.maxAnisotropy`.
   Follow `fragment_texture::max_aniso()` for valid configuration overrides
   outside strict mode. Map wrap → repeat, mirror → mirror repeat, clamp and
   clamp-to-edge → clamp-to-edge as in Vulkan. Reject border and mirror-once
-  modes. Minifiers 1–2 use level zero; 3–4 choose the nearest mip and 5–6
+  modes. Validate R (ADDRESS bits 16–19) for cubes and volumes and set
+  `rAddressMode`; canonicalize unused R to clamp-to-edge for 2D. Cube face
+  selection uses native direction sampling, not three independently wrapped
+  coordinates. Minifiers 1–2 use level zero; 3–4 choose the nearest mip and 5–6
   interpolate mips. Odd minifiers use nearest texels, even ones linear.
   A single-level image keeps only the within-level filter. Decode unsigned
   4.8 min/max LOD from CONTROL0 bits 19–30 and 7–18, reject inverted ranges,
   and cap each at the last level. No convolution, sampler bias or generation.
-- Shader and PSO keys do not depend on guest addresses or sampler values.
+- The canonical FP key and hash include only **referenced** texture types.
+  Changing 2D/cube/3D at a used unit changes the function and thus PSO;
+  dimensions in texels, addresses, remaps and sampler values are not shader state.
   A draw must upload **every** required texture/sampler pair, including
   sparse slots. Recheck the exact cached textures after taking the queue
   permit and applying invalidations, then bind at the original indices with
@@ -409,8 +446,9 @@ Run `python3 ios/tests/test_metal_renderer.py -v` on a C++20 host. This exercise
 selection, layout, clipping, byte order, scaling, surface keys, guest tags,
 eviction, clear masks, golden MSL, opcode and malformed-input rejection,
 constant packing, attribute conversion, index expansion, register gating,
-texture decoding, rectangular swizzles, mip offsets, LOD clamps, all low-word
-remap encodings, anisotropy, TXD operands, transfer
+texture decoding, rectangular and volume Morton order, cube face strides,
+mip depths and offsets, LOD clamps, all low-word remap encodings, anisotropy,
+typed TXD operands, mixed texture types, transfer
 regions, readback byte order, guest changes, sampler keys, sparse
 bindings, mock compile failures and pipeline keys, not the Apple SDK, VM or GPU.
 
@@ -468,6 +506,29 @@ at 1× (swizzle XY and ZW of one `(.5,0,0,.5)` literal). With anisotropy
 override off, switch CONTROL0 to `0x80060040` and
 check the 8× sampler and unchanged upload/PSO on oblique minification.
 
+For a cube use a 128-byte-aligned base, `FORMAT=0x0003852D`,
+`IMAGE_RECT=0x00040004` and `ADDRESS=0x00030303`. Give each face a distinct
+color and label its corners. Offsets within each face are 0, 64 and 80;
+the next face starts every 128 bytes (724 visible-span bytes). Repeat with
+`FORMAT=0x0003A52D`, `CONTROL3=20`: offsets 0, 80 and 120, stride 140,
+span 824. Disable the TEX0 2D override and supply float4 directions with W=1.
+Check ±X, ±Y, ±Z in that order against slices 0–5, tilted directions, seams,
+TXL 0/1/2 and TXD with independent direction gradients. Inspect all six
+faces of each mip. Change only the last texel on −Z and repeat the draw.
+
+For a 4×4×4 volume use `FORMAT=0x0003A539`, `CONTROL3=0x00400014` and the
+same rect. Fill depth 4/2/1 starting at 0/320/400, with 80/40/20 guest bytes
+per plane. Inspect a 3D texture, not an array. Repeat with `FORMAT=0x00038539`
+and XYZ Morton data at 0/256/288. Use nearest filtering at Z = (slice + .5)/4,
+then linear filtering between planes. Compare repeat `ADDRESS=0x00010303`
+and clamp `0x00030303` beyond Z=1. Check TXD with gradients `(0,0,.5)` and
+`(0,.5,0)` on distinct-color mips at 1×. Switch one slot between 2D, cube
+and 3D without changing FP words, then mix them at units 0/5/15. Inspect
+typed functions, remaps, samplers and PSO reuse. Try a non-square cube,
+missing final face byte, zero depth, packed NPOT volume, VTC, main memory
+or a missing gradient lane. Expect no geometry pass for a referenced failure,
+no effect for an unused unit and recovery on the next supported draw.
+
 Blit the cleared/drawn 64×64 target to a different pitched local buffer via
 NV3089. Test 1:1 and `DS_DX=DT_DY=0x00080000` (2×) with ZOH, a nonzero
 output offset and a cropped clip. Check `guest blit`, preserved alpha and
@@ -510,7 +571,7 @@ Rough effort for one engineer familiar with RSX and Metal, not game compatibilit
 | Stage | Exit criterion | Effort |
 | --- | --- | --- |
 | Bring-up | Apple build, device smoke test, lifecycle and GPU capture | 2–4 days |
-| Textures | Validate color decoding, remaps, gradients and anisotropy on device; extend mapped-memory and cube/volume coverage | 2–4 weeks |
+| Textures | Validate cube orientation, volume filtering, color remaps, gradients and anisotropy on device; extend mapped-memory and compressed volume support | 2–4 weeks |
 | Surfaces | Track color/depth aliases and cache invalidation; pass guest clear, blit and readback tests | 3–6 weeks |
 | Shaders | Validate compiled subset and bindings; expand precision, control flow, texture and export support | 4–8 weeks |
 | Geometry and pipeline cache | Validate first draws, then expand fetch modes, fixed-function coverage, batching and cache policy | 3–6 weeks |

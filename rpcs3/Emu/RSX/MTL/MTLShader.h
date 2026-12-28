@@ -1,6 +1,6 @@
 #pragma once
 
-#include "util/types.hpp"
+#include "Emu/RSX/gcm_enums.h"
 
 #include <array>
 #include <list>
@@ -20,8 +20,8 @@ namespace mtl::shader
 		stage type;
 		u32 vertex_output_mask = 0;
 		u32 fragment_control = 0;
-		u16 textures_2d = 0;
 		u16 texcoord_2d = 0;
+		std::array<rsx::texture_dimension_extended, 16> textures{};
 
 		bool operator==(const state&) const = default;
 	};

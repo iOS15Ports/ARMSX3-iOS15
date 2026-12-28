@@ -4,6 +4,7 @@
 #include "Emu/RSX/Utils/color_utils.hpp"
 #include "Emu/RSX/rsx_methods.h"
 #include "3rdparty/bcdec/bcdec.hpp"
+#include "util/asm.hpp"
 
 #include <bit>
 #include <cstring>
@@ -12,8 +13,11 @@
 
 namespace mtl::texture
 {
+	using enum rsx::texture_dimension_extended;
+
 	constexpr u32 max_bytes = 32 * 1024 * 1024;
 	constexpr u32 max_levels = std::bit_width(scanout::max_dimension);
+	constexpr u32 max_volume_dimension = 2048;
 
 	struct format_block
 	{
@@ -24,13 +28,25 @@ namespace mtl::texture
 	{
 		struct level
 		{
-			u16 width, height;
+			u16 width, height, depth;
 			u32 pitch;
 			u64 source_offset, decoded_offset;
+
+			constexpr u32 upload_row_bytes() const { return width * 4u; }
+			constexpr u32 upload_image_bytes() const { return depth > 1 ? upload_row_bytes() * height : 0; }
 		};
 
 		std::array<level, max_levels> levels{};
+		u64 source_face_stride = 0, decoded_face_stride = 0;
 		u64 source_bytes = 0, decoded_bytes = 0;
+
+		constexpr level subresource(u32 face, u32 index) const
+		{
+			auto result = levels[index];
+			result.source_offset += face * source_face_stride;
+			result.decoded_offset += face * decoded_face_stride;
+			return result;
+		}
 	};
 
 	struct image_key
@@ -40,6 +56,8 @@ namespace mtl::texture
 		u8 format;
 		bool swizzled;
 		u16 levels = 1;
+		rsx::texture_dimension_extended dimension = texture_dimension_2d;
+		u16 depth = 1;
 
 		bool operator==(const image_key&) const = default;
 
@@ -69,6 +87,7 @@ namespace mtl::texture
 		constexpr u32 columns() const { return (width + block().width - 1) / block().width; }
 		constexpr u32 rows() const { return (height + block().height - 1) / block().height; }
 		constexpr u32 row_bytes() const { return columns() * block().bytes; }
+		constexpr u32 faces() const { return dimension == texture_dimension_cubemap ? 6 : 1; }
 
 		constexpr u16 level_limit() const
 		{
@@ -79,17 +98,25 @@ namespace mtl::texture
 		constexpr mip_chain layout() const
 		{
 			mip_chain chain;
-			if (!block().bytes || !width || !height || !levels || levels > max_levels || levels > level_limit()) return chain;
+			if (!block().bytes || !width || !height || !depth || !levels || levels > max_levels || levels > level_limit() ||
+				pitch < row_bytes() || pitch > scanout::max_dimension * 4) return chain;
 			auto level = *this;
 			for (u32 index = 0; index < levels; ++index)
 			{
-				chain.levels[index] = {level.width, level.height, level.pitch, chain.source_bytes, chain.decoded_bytes};
-				chain.source_bytes += u64{level.pitch} * (level.rows() - 1) + (index + 1 == levels ? level.row_bytes() : level.pitch);
-				chain.decoded_bytes += u64{level.width} * level.height * 4;
+				chain.levels[index] = {level.width, level.height, level.depth, level.pitch, chain.source_face_stride, chain.decoded_face_stride};
+				chain.source_face_stride += u64{level.pitch} * level.rows() * level.depth;
+				chain.decoded_face_stride += u64{level.width} * level.height * level.depth * 4;
+				if (index + 1 == levels) break;
 				level.width = std::max(1, level.width / 2);
 				level.height = std::max(1, level.height / 2);
+				level.depth = std::max(1, level.depth / 2);
 				if (swizzled) level.pitch = level.row_bytes();
 			}
+			chain.source_bytes = chain.source_face_stride - level.pitch + level.row_bytes();
+			if (swizzled && dimension == texture_dimension_cubemap)
+				chain.source_face_stride = utils::align(chain.source_face_stride, CELL_GCM_TEXTURE_SWIZZLED_CUBEMAP_FACE_ALIGN_OFFSET);
+			chain.source_bytes += (faces() - 1) * chain.source_face_stride;
+			chain.decoded_bytes = faces() * chain.decoded_face_stride;
 			return chain;
 		}
 
@@ -101,13 +128,27 @@ namespace mtl::texture
 		{
 			const auto storage = block();
 			if (!storage.bytes || !width || !height || width > scanout::max_dimension || height > scanout::max_dimension ||
-				address % storage.bytes || pitch % storage.bytes || pitch < row_bytes() || pitch > scanout::max_dimension * 4 ||
+				address % storage.bytes || pitch % storage.bytes ||
 				address < rsx::constants::local_mem_base || local_size > scanout::max_local_bytes || (swizzled && pitch != row_bytes()))
 				return false;
-			if (swizzled && storage.width == 1)
+			switch (dimension)
 			{
-				const u32 side = std::min(width, height);
-				if (!std::has_single_bit(side) || std::max(width, height) % side) return false;
+			case texture_dimension_cubemap:
+				if (width != height || address % CELL_GCM_TEXTURE_CUBEMAP_ALIGN_OFFSET) return false;
+				[[fallthrough]];
+			case texture_dimension_2d:
+				if (depth != 1) return false;
+				if (swizzled && storage.width == 1)
+				{
+					const u32 side = std::min(width, height);
+					if (!std::has_single_bit(side) || std::max(width, height) % side) return false;
+				}
+				break;
+			case texture_dimension_3d:
+				if (storage.width != 1 || !depth || std::max({width, height, depth}) > max_volume_dimension) return false;
+				if (swizzled && (!std::has_single_bit(width) || !std::has_single_bit(height) || !std::has_single_bit(depth))) return false;
+				break;
+			default: return false;
 			}
 			if (storage.height == 4 && levels > 1 && (!std::has_single_bit(width) || !std::has_single_bit(height)))
 				return false;
@@ -121,7 +162,7 @@ namespace mtl::texture
 
 	struct sampler_key
 	{
-		rsx::texture_wrap_mode wrap_s, wrap_t;
+		rsx::texture_wrap_mode wrap_s, wrap_t, wrap_r;
 		bool min_linear, mag_linear;
 		mip_filter mip = mip_filter::none;
 		u16 min_lod = 0, max_lod = 0;
@@ -130,7 +171,8 @@ namespace mtl::texture
 		auto operator<=>(const sampler_key&) const = default;
 	};
 
-	constexpr std::optional<sampler_key> decode_sampler(u32 address, u32 filter, u32 control = 0, u16 levels = 1, u32 aniso_override = 0)
+	constexpr std::optional<sampler_key> decode_sampler(u32 address, u32 filter, u32 control = 0, u16 levels = 1,
+		u32 aniso_override = 0, rsx::texture_dimension_extended dimension = texture_dimension_2d)
 	{
 		using enum rsx::texture_wrap_mode;
 		const auto wrap_mode = [](u32 value)
@@ -140,7 +182,8 @@ namespace mtl::texture
 		};
 		const auto wrap_s = wrap_mode(address);
 		const auto wrap_t = wrap_mode(address >> 8);
-		for (const auto mode : {wrap_s, wrap_t})
+		const auto wrap_r = dimension == texture_dimension_2d ? clamp_to_edge : wrap_mode(address >> 16);
+		for (const auto mode : {wrap_s, wrap_t, wrap_r})
 			if (mode != wrap && mode != mirror && mode != clamp_to_edge) return std::nullopt;
 
 		const u32 min_filter = (filter >> 16) & 7;
@@ -152,7 +195,7 @@ namespace mtl::texture
 			min_filter == CELL_GCM_TEXTURE_LINEAR_LINEAR;
 		const u32 min_lod = (control >> 19) & 0xfff, max_lod = (control >> 7) & 0xfff;
 		if (!levels || levels > max_levels || min_lod > max_lod) return std::nullopt;
-		sampler_key key{wrap_s, wrap_t, linear, mag_filter == CELL_GCM_TEXTURE_LINEAR};
+		sampler_key key{wrap_s, wrap_t, wrap_r, linear, mag_filter == CELL_GCM_TEXTURE_LINEAR};
 		constexpr std::array<u8, 8> ratios{1, 2, 4, 6, 8, 10, 12, 16};
 		key.anisotropy = ratios[(control >> 4) & 7];
 		if (aniso_override && std::find(ratios.begin(), ratios.end(), aniso_override) != ratios.end())
@@ -197,21 +240,34 @@ namespace mtl::texture
 		const u32 address = raw[NV4097_SET_TEXTURE_ADDRESS + base];
 		const u32 filter = raw[NV4097_SET_TEXTURE_FILTER + base];
 		const u32 offset = raw[NV4097_SET_TEXTURE_OFFSET + base] & 0x7fff'ffff;
-		constexpr u32 local_2d = (CELL_GCM_LOCATION_LOCAL + 1) | (CELL_GCM_TEXTURE_BORDER_COLOR << 3) | (CELL_GCM_TEXTURE_DIMENSION_2 << 4);
+		constexpr u32 local = (CELL_GCM_LOCATION_LOCAL + 1) | (CELL_GCM_TEXTURE_BORDER_COLOR << 3);
 		constexpr u32 aniso_bias_remap_gamma = (15u << 4) | (15u << 12) | (0xffu << 20);
 		constexpr u32 lod_bias_signed = 0x1fff | (15u << 28);
-		if (!(control >> 31) || (control & (1u << 2)) || (format & 0xff) != local_2d ||
+		if (!(control >> 31) || (control & (1u << 2)) ||
 			(address & aniso_bias_remap_gamma) || (filter & lod_bias_signed) ||
 			local_size > scanout::max_local_bytes || offset >= local_size)
 			return std::nullopt;
 
 		const u32 rect = raw[NV4097_SET_TEXTURE_IMAGE_RECT + base];
+		const u32 control3 = raw[NV4097_SET_TEXTURE_CONTROL3 + unit];
 		const u8 type = static_cast<u8>(format >> 8);
-		image_key image{rsx::constants::local_mem_base + offset, raw[NV4097_SET_TEXTURE_CONTROL3 + unit] & 0xfffff,
+		image_key image{rsx::constants::local_mem_base + offset, control3 & 0xfffff,
 			static_cast<u16>(rect >> 16), static_cast<u16>(rect), static_cast<u8>(type & ~CELL_GCM_TEXTURE_LN), !(type & CELL_GCM_TEXTURE_LN)};
+		switch (format & 0xff)
+		{
+		case local | (CELL_GCM_TEXTURE_DIMENSION_2 << 4): break;
+		case local | (CELL_GCM_TEXTURE_DIMENSION_2 << 4) | (1u << 2):
+			image.dimension = texture_dimension_cubemap;
+			break;
+		case local | (CELL_GCM_TEXTURE_DIMENSION_3 << 4):
+			image.dimension = texture_dimension_3d;
+			image.depth = static_cast<u16>(control3 >> 20);
+			break;
+		default: return std::nullopt;
+		}
 		if (image.swizzled) image.pitch = image.row_bytes();
 		image.levels = std::min(static_cast<u16>(format >> 16), image.level_limit());
-		const auto sampler = decode_sampler(address, filter, control, image.levels, aniso_override);
+		const auto sampler = decode_sampler(address, filter, control, image.levels, aniso_override, image.dimension);
 		const auto remap = decode_remap(raw[NV4097_SET_TEXTURE_CONTROL1 + base]);
 		if (!sampler || !remap || !image.valid(local_size)) return std::nullopt;
 		return binding{image, *sampler, *remap};
@@ -259,30 +315,44 @@ namespace mtl::texture
 
 	inline bool decode_level(const image_key& image, std::span<const u8> source, std::span<u8> output)
 	{
-		if (image.levels != 1 || !image.valid(scanout::max_local_bytes) || source.size() < image.source_bytes() || output.size() < image.decoded_bytes())
+		if (image.levels != 1 || image.faces() != 1 || !image.valid(scanout::max_local_bytes) ||
+			source.size() < image.source_bytes() || output.size() < image.decoded_bytes())
 			return false;
 
 		const auto storage = image.block();
 		if (storage.width == 1)
 		{
-			const u32 side = std::min(image.width, image.height);
-			const u32 interleaved = side * side - 1;
-			const u32 column_mask = 0x5555'5555u | ~interleaved;
-			const u32 row_mask = 0xaaaa'aaaau | ~interleaved;
-			u32 row_offset = 0;
-			for (u32 row = 0; row < image.height; ++row)
+			u32 column_mask = 0, row_mask = 0, slice_mask = 0;
+			if (image.swizzled)
 			{
-				u32 column_offset = 0;
-				for (u32 column = 0; column < image.width; ++column)
+				u32 shift = 0;
+				for (u32 bit = 1; bit < std::max({image.width, image.height, image.depth}); bit <<= 1)
 				{
-					const u32 offset = image.swizzled ? (row_offset | column_offset) * storage.bytes : row * image.pitch + column * storage.bytes;
-					std::array<u8, 4> bgra;
-					if (!decode_texel(image.format, source.data() + offset, bgra)) return false;
-					std::memcpy(output.data(), bgra.data(), 4);
-					output = output.subspan(4);
-					column_offset = (column_offset - column_mask) & column_mask;
+					if (bit < image.width) column_mask |= 1u << shift++;
+					if (bit < image.height) row_mask |= 1u << shift++;
+					if (bit < image.depth) slice_mask |= 1u << shift++;
 				}
-				row_offset = (row_offset - row_mask) & row_mask;
+			}
+			u32 slice_offset = 0;
+			for (u32 slice = 0; slice < image.depth; ++slice)
+			{
+				u32 row_offset = 0;
+				for (u32 row = 0; row < image.height; ++row)
+				{
+					u32 column_offset = 0;
+					for (u32 column = 0; column < image.width; ++column)
+					{
+						const u32 offset = image.swizzled ? (slice_offset | row_offset | column_offset) * storage.bytes :
+							(slice * image.height + row) * image.pitch + column * storage.bytes;
+						std::array<u8, 4> bgra;
+						if (!decode_texel(image.format, source.data() + offset, bgra)) return false;
+						std::memcpy(output.data(), bgra.data(), 4);
+						output = output.subspan(4);
+						column_offset = (column_offset - column_mask) & column_mask;
+					}
+					row_offset = (row_offset - row_mask) & row_mask;
+				}
+				slice_offset = (slice_offset - slice_mask) & slice_mask;
 			}
 			return true;
 		}
@@ -329,10 +399,12 @@ namespace mtl::texture
 		const auto chain = image.layout();
 		if (!image.valid(scanout::max_local_bytes) || source.size() < chain.source_bytes || output.size() < chain.decoded_bytes)
 			return false;
+		for (u32 face = 0; face < image.faces(); ++face)
 		for (u32 index = 0; index < image.levels; ++index)
 		{
-			const auto& level = chain.levels[index];
-			const image_key key{static_cast<u32>(image.address + level.source_offset), level.pitch, level.width, level.height, image.format, image.swizzled};
+			const auto level = chain.subresource(face, index);
+			const image_key key{static_cast<u32>(image.address + level.source_offset), level.pitch, level.width, level.height,
+				image.format, image.swizzled, 1, image.dimension == texture_dimension_3d ? texture_dimension_3d : texture_dimension_2d, level.depth};
 			if (!decode_level(key, source.subspan(level.source_offset), output.subspan(level.decoded_offset))) return false;
 		}
 		return true;
