@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// The product log: the core's RPCS3.log plus header lines and one IOSDIAG perf line a second; it never writes paths or identifiers.
+// The product log: the core's RPCS3.log plus header lines; no perf sampling (removed for power); it never writes paths or identifiers.
 #include "diag_log.h"
 #include "frame_time_stats.h"
 #include "gpu_busy.h"
@@ -1023,218 +1023,40 @@ namespace
 		return "stikdebug-fallback";
 	}
 
-	// Notice and never error: the log ring keeps every error-level line, and this one would push the errors out.
+	// Power: no perf sampling. This loop only re-asserts verbose/quiet log
+	// channels (configure_logs lowers them on Load/Run/stop) and runs the
+	// stall check, which needs just the guest flip counter once a second.
+	// Upstream RPCS3.log lines are untouched.
 	void perf_loop()
 	{
-		pthread_setname_np("ARMSX3 diag perf");
-
-		using clock = std::chrono::steady_clock;
-
-		// shortcut: the state and the two RSX fields are not read in one atomic step; a hard guarantee needs a core hook.
+		pthread_setname_np("ARMSX3 diag");
 		uint64_t vblanks = 0;
 		uint64_t last_flips = 0;
 		Rpcs3IOS_GetFrameCounters(&vblanks, &last_flips);
-
-		// Zero, not a load: the counter is installed before this thread starts, so lines logged in between would vanish.
-		u64 last_adds = 0;
-		u64 last_energy_nj = 0;
-		u64 last_penergy_nj = 0;
-		u64 last_wkups = 0;
-		u64 last_cpu_time = 0;
-		u64 last_ptime = 0;
-		u64 last_runnable_time = 0;
-		u64 ticks = 0;
-		bool prepare_told = false;
-		std::vector<u32> window;
-		auto last = clock::now();
-
 		for (;;)
 		{
 			std::this_thread::sleep_for(std::chrono::seconds(1));
-
-			// Every boot resets the channel levels, so verbose is re-asserted here within a second.
 			{
 				std::lock_guard lock(s_verbose_mutex);
-
 				if (s_verbose && logs::get_level("RSX") != logs::level::trace)
 				{
 					set_verbose_channels(logs::level::trace);
 				}
 			}
-
-			// Silence All Logs puts every channel at `always`, which would stop this line; IOSDIAG alone comes back.
-			if (logs::get_level("IOSDIAG") < logs::level::notice)
-			{
-				logs::set_level("IOSDIAG", logs::level::notice);
-			}
-
-			// shortcut: configure_logs lowers these on every Load, Run and stop, and this raise lags it by up to a second.
 			quiet_channels();
-
 			uint64_t flips = 0;
 			Rpcs3IOS_GetFrameCounters(&vblanks, &flips);
-
-			// The swap hands the RSX thread back this vector's capacity, so it stops allocating after a few windows.
-			{
-				std::lock_guard lock(s_window_mutex);
-				window.swap(s_window);
-			}
-
-			// Before the stats, which sort the window.
-			if (logs::get_level("IOSDIAG") == logs::level::trace)
-			{
-				std::string us;
-
-				for (const u32 v : window)
-				{
-					fmt::append(us, "%s%u", us.empty() ? "" : ",", v);
-				}
-
-				diag_log.trace("frames n=%u us=%s", window.size(), us);
-			}
-
-			const armsx3::bridge::diag::frame_time_stats ft = armsx3::bridge::diag::compute_frame_time_stats(window);
-			window.clear();
-
-			const auto now = clock::now();
-			const double seconds = std::chrono::duration<double>(now - last).count();
-			// A boot or a stop resets the flip index; that interval reads 0.
 			const u64 frames = flips >= last_flips ? flips - last_flips : 0;
-			const double fps = seconds > 0 ? static_cast<double>(frames) / seconds : 0.0;
-			const double frame_ms = fps > 0 ? 1000.0 / fps : 0.0;
-
-			const u64 adds = s_shader_adds.load(std::memory_order_relaxed);
-
-			u64 vk_texture = 0;
-			u64 vk_surface = 0;
-			u64 vk_total = 0;
-			vk::vmm_get_usage_snapshot(vk_texture, vk_surface, vk_total);
-			// vk_blk_mib minus vk_mib is VMA's slack; jit3_mib is pool 3's peak since launch.
-			const u64 vk_blocks = vk::vmm_get_device_local_block_bytes();
-			utils::jit_dual_map_report jit{};
-			utils::jit_dual_map_report_pool(utils::jit_pool::llvm_code, &jit);
-			// jit2_mib is pool 2's code high-water mark; it resets when the emulator stops.
-			u8* const pool2 = jit_runtime::alloc(0, 0, true);
-			const u64 jit2_bytes = pool2 ? static_cast<u64>(jit_runtime::alloc(0, 1, true) - pool2) : 0;
-			utils::jit_dual_map_note_peaks(jit2_bytes, !Emu.IsStopped());
-
-			char second_pass[320];
-
-			if (utils::jit_second_pass_tick(!Emu.IsStopped(), second_pass, sizeof(second_pass)))
-			{
-				diag_log.notice("%s", second_pass);
-			}
-
-			// Once per launch: the StikDebug route's stderr is unreadable after the relaunch, so reports are read against this line.
-			if (!prepare_told)
-			{
-				prepare_told = true;
-				const char* const reason = jit.enabler_reason;
-				diag_log.notice("jit prepare route=%s reason=%s script=%s pool2_mib=%u pool3_mib=%u pages_ok=%d elapsed_ms=%d budget_hit=%d first_refused_off=%d sessions=%u budget_pages=%u need2_mib=%u need3_mib=%u share2_mib=%u share3_mib=%u budget_ms=%d",
-					jit_route_word(reason),
-					reason == nullptr ? "none" : reason, jit.script_outcome == nullptr ? "none" : jit.script_outcome,
-					jit.pool2_limit_bytes >> 20, jit.pool3_limit_bytes >> 20, jit.script_pages_ok, jit.script_elapsed_ms,
-					jit.script_budget_hit, jit.script_first_refused_off, jit.split_sessions, jit.split_budget_pages,
-					jit.split_need2_bytes >> 20, jit.split_need3_bytes >> 20, jit.split_share2_bytes >> 20, jit.split_share3_bytes >> 20, jit.script_budget_ms);
-			}
-
-			const task_vm_info_data_t vm = vm_snapshot();
-			const rusage_info_v6 io = io_snapshot();
-			malloc_statistics_t heap{};
-			// nullptr sums every zone.
-			malloc_zone_statistics(nullptr, &heap);
-
-			// The time is read inside the lock, so every span already added ended before it.
-			armsx3::bridge::diag::gpu_busy_tick gpu{};
-			{
-				std::lock_guard lock(s_gpu_mutex);
-				gpu = armsx3::bridge::diag::gpu_busy_take(s_gpu, host_seconds(), frames);
-			}
-
-			// A counter that reads zero is unavailable and the fields report -1; the previous reading is kept so the next delta stays honest.
-			double cpu_mj_frame = -1.0;
-			double pcore_pct = -1.0;
-			double wkups_s = -1.0;
-			const u64 wkups = io.ri_interrupt_wkups + io.ri_pkg_idle_wkups;
-
-			if (io.ri_energy_nj > last_energy_nj)
-			{
-				const double energy_nj = static_cast<double>(io.ri_energy_nj - last_energy_nj);
-				cpu_mj_frame = frames > 0 ? energy_nj / 1e6 / static_cast<double>(frames) : -1.0;
-				pcore_pct = io.ri_penergy_nj >= last_penergy_nj ? 100.0 * static_cast<double>(io.ri_penergy_nj - last_penergy_nj) / energy_nj : -1.0;
-			}
-
-			if (io.ri_energy_nj != 0)
-			{
-				last_energy_nj = io.ri_energy_nj;
-				last_penergy_nj = io.ri_penergy_nj;
-			}
-
-			if (wkups > last_wkups && seconds > 0)
-			{
-				wkups_s = static_cast<double>(wkups - last_wkups) / seconds;
-			}
-
-			if (wkups != 0)
-			{
-				last_wkups = wkups;
-			}
-
-			// Runnable time counts running plus waiting for a core, so ready_cores is the average number of threads kept waiting.
-			double cpu_cores = -1.0;
-			double ready_cores = -1.0;
-			double ptime_pct = -1.0;
-			const u64 cpu_time = io.ri_user_time + io.ri_system_time;
-			const u64 ptime = io.ri_user_ptime + io.ri_system_ptime;
-
-			if (cpu_time > last_cpu_time && io.ri_runnable_time >= last_runnable_time && ptime >= last_ptime && seconds > 0)
-			{
-				const u64 cpu_delta = cpu_time - last_cpu_time;
-				const u64 runnable_delta = io.ri_runnable_time - last_runnable_time;
-				cpu_cores = mach_seconds(cpu_delta) / seconds;
-				// The two timers tick at different moments, so a fully fed second can read a hair below zero.
-				ready_cores = runnable_delta > cpu_delta ? mach_seconds(runnable_delta - cpu_delta) / seconds : 0.0;
-				ptime_pct = 100.0 * static_cast<double>(ptime - last_ptime) / static_cast<double>(cpu_delta);
-			}
-
-			if (cpu_time != 0)
-			{
-				last_cpu_time = cpu_time;
-				last_ptime = ptime;
-				last_runnable_time = io.ri_runnable_time;
-			}
-
-			diag_log.notice("perf fps=%.1f frame_ms=%.1f shaders_new=%u mem_mib=%u headroom_mib=%d vk_mib=%u vk_tex_mib=%u vk_rtt_mib=%u int_mib=%u cmp_mib=%u gfx_mib=%u pnv_mib=%u malloc_mib=%u mtl_mib=%u vk_blk_mib=%u jit2_mib=%u jit3_mib=%u thermal=%s ft_n=%u ft_low1_fps=%.1f ft_p95_ms=%.1f ft_p99_ms=%.1f ft_gt100=%u ft_gt250=%u ft_gt500=%u dsk_wr_mib=%u lgc_wr_mib=%u gpu_ms=%.1f gpu_pct=%.0f gpu_cbs=%u cpu_mj_frame=%.2f pcore_pct=%.0f wkups_s=%.0f cpu_cores=%.2f ready_cores=%.2f ptime_pct=%.0f",
-				fps, frame_ms, adds - last_adds, vm.phys_footprint >> 20, headroom_mib(), vk_total >> 20, vk_texture >> 20, vk_surface >> 20,
-				vm.internal >> 20, vm.compressed >> 20,
-				static_cast<u64>(vm.ledger_tag_graphics_footprint + vm.ledger_tag_graphics_footprint_compressed) >> 20,
-				static_cast<u64>(vm.ledger_purgeable_nonvolatile + vm.ledger_purgeable_novolatile_compressed) >> 20,
-				static_cast<u64>(heap.size_in_use) >> 20, metal_allocated_bytes() >> 20,
-				vk_blocks >> 20, jit2_bytes >> 20, (jit.llvm_units_peak * jit.llvm_unit_bytes) >> 20,
-				thermal_word(), ft.n, ft.low1_fps, ft.p95_ms, ft.p99_ms, ft.gt100, ft.gt250, ft.gt500,
-				io.ri_diskio_byteswritten >> 20, io.ri_logical_writes >> 20, gpu.gpu_ms, gpu.gpu_pct, gpu.cbs, cpu_mj_frame, pcore_pct, wkups_s, cpu_cores, ready_cores, ptime_pct);
-
-			// The lock is held across the dump, which never waits on a lock.
+			last_flips = flips;
 			{
 				std::lock_guard lock(s_stall_mutex);
 				const auto why = armsx3::bridge::diag::stall_tick(s_stall, static_cast<u64>(Emu.GetEmulationIdentifier()), Emu.IsRunning(),
 					Emu.IsPaused(), Emu.IsStopped() && !Emu.IsStopped(true), frames);
-
 				if (why != armsx3::bridge::diag::stall_reason::none)
 				{
 					dump_stalled_threads(why);
 				}
 			}
-
-			// Every 5 s: a name list every second would double the log for little extra.
-			if (ticks++ % 5 == 0)
-			{
-				diag_log.notice("threads busy=%s", busy_threads());
-			}
-
-			last = now;
-			last_flips = flips;
-			last_adds = adds;
 		}
 	}
 }
@@ -1305,10 +1127,7 @@ namespace armsx3::bridge::diag
 		static fatal_counter s_fatal;
 		logs::listener::add(&s_fatal);
 
-		unsigned gpu_classes = 0;
-		std::string gpu_names;
-		const char* const gpu_word = install_gpu_time_hook(gpu_classes, gpu_names);
-		diag_log.notice("gpu time hook=%s classes=%u names=%s", gpu_word, gpu_classes, gpu_names.empty() ? "-" : gpu_names);
+		diag_log.notice("gpu time hook=off (perf sampling removed)");
 
 		// Leaked with the process: it reports for as long as the process lives.
 		const dispatch_source_t pressure = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
@@ -1359,50 +1178,6 @@ namespace armsx3::bridge::diag
 
 	void note_flip()
 	{
-		if (!s_started.load(std::memory_order_relaxed))
-		{
-			return;
-		}
-
-		auto* rsx = rsx::get_current_renderer();
-
-		if (!rsx)
-		{
-			return;
-		}
-
-		// thread_local because each boot runs a new RSX thread, so a boot's first flip only sets the baseline.
-		static thread_local u64 s_last_index = umax;
-		static thread_local u64 s_last_time = 0;
-		static thread_local u64 s_last_pause = 0;
-
-		// An overlay's native-UI flip does not advance the guest flip index, so it is not a frame.
-		const u64 index = rsx->display_ctrl().get_flip_index();
-
-		if (index == s_last_index)
-		{
-			return;
-		}
-
-		const u64 time = get_system_time();
-		const u64 pause = Emu.GetPauseTime();
-
-		if (s_last_index != umax)
-		{
-			const u64 elapsed = time > s_last_time ? time - s_last_time : 0;
-			const u64 paused = pause > s_last_pause ? pause - s_last_pause : 0;
-			const u64 interval = std::min<u64>(elapsed > paused ? elapsed - paused : 0, UINT32_MAX);
-
-			std::lock_guard lock(s_window_mutex);
-
-			if (s_window.size() < k_window_cap)
-			{
-				s_window.push_back(static_cast<u32>(interval));
-			}
-		}
-
-		s_last_index = index;
-		s_last_time = time;
-		s_last_pause = pause;
+		// Perf sampling removed for power; flips are counted by the core.
 	}
 }
