@@ -145,7 +145,8 @@ namespace mtl::texture
 				}
 				break;
 			case texture_dimension_3d:
-				if (storage.width != 1 || !depth || std::max({width, height, depth}) > max_volume_dimension) return false;
+				if (storage.width != 1 && (storage.width != 2 || swizzled)) return false;
+				if (!depth || std::max({width, height, depth}) > max_volume_dimension) return false;
 				if (swizzled && (!std::has_single_bit(width) || !std::has_single_bit(height) || !std::has_single_bit(depth))) return false;
 				break;
 			default: return false;
@@ -230,7 +231,8 @@ namespace mtl::texture
 		channel_map remap;
 	};
 
-	inline std::optional<binding> describe(const rsx::rsx_state& regs, u32 unit, u32 local_size, u32 aniso_override = 0)
+	inline std::optional<binding> describe(const rsx::rsx_state& regs, u32 unit, u32 local_size, u32 aniso_override = 0,
+		float lod_bias_addend = 0.f)
 	{
 		if (unit >= regs.fragment_textures.size()) return std::nullopt;
 		const auto& raw = regs.registers;
@@ -268,8 +270,9 @@ namespace mtl::texture
 		if (image.swizzled) image.pitch = image.row_bytes();
 		image.levels = std::min(static_cast<u16>(format >> 16), image.level_limit());
 		const auto sampler = decode_sampler(address, filter, control, image.levels, aniso_override, image.dimension);
+		if (!sampler || (sampler->mip != mip_filter::none && lod_bias_addend != 0.f)) return std::nullopt;
 		const auto remap = decode_remap(raw[NV4097_SET_TEXTURE_CONTROL1 + base]);
-		if (!sampler || !remap || !image.valid(local_size)) return std::nullopt;
+		if (!remap || !image.valid(local_size)) return std::nullopt;
 		return binding{image, *sampler, *remap};
 	}
 
@@ -360,10 +363,10 @@ namespace mtl::texture
 		if (storage.width == 2)
 		{
 			const u32 red = image.format == CELL_GCM_TEXTURE_COMPRESSED_B8R8_G8R8 ? 1 : 0;
-			for (u32 row = 0; row < image.height; ++row)
+			for (u32 row = 0; row < u32{image.height} * image.depth; ++row)
 			for (u32 column = 0; column < image.width; ++column)
 			{
-				const auto* pair = source.data() + row * image.pitch + (column / 2) * 4;
+				const auto* pair = source.data() + u64{row} * image.pitch + (column / 2) * 4;
 				output[0] = pair[1 - red];
 				output[1] = pair[3 - red];
 				output[2] = pair[red + (column % 2) * 2];

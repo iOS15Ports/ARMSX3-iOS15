@@ -7,9 +7,12 @@ draws are skipped, not handed to Vulkan. Unsupported shaders, textures and
 memory accesses can still leave frames blank, stale or incomplete. There are no
 overlays, screenshot readback or calls into Vulkan/MoltenVK.
 
-## Stage 9 status
+## Texture branch status (on top of stage 9)
 
-Wired in source; an Apple build and device validation are still required.
+Pitched 3D shared-channel textures are wired in source on the
+`metal-textures-20261228` branch. Mip-filtered draws
+now reject a nonzero configured LOD bias instead of silently ignoring it.
+An Apple build and device validation are still required.
 Vulkan remains the iOS default. Choose **Settings → Renderer → Renderer →
 Metal (experimental, limited draws and blits)** and start a new session. The global and
 per-game settings files store `Video` → `Renderer: Metal`, not the display
@@ -220,13 +223,15 @@ render-target, transfer or display formats.
 | --- | --- | --- | --- |
 | `0x29` | 2D | `texture2d<float>` | All 15 formats below. 1–4096 per axis. |
 | `0x2D` | 2D + cube bit | `texturecube<float>` | All 15 formats. Six square faces, 1–4096 per side, 128-byte-aligned base. |
-| `0x39` | 3D | `texture3d<float>` | The 10 single-texel formats below. 1–2048 per axis. Pitched NPOT allowed; packed requires power-of-two X, Y and Z. |
+| `0x39` | 3D | `texture3d<float>` | 10 single-texel formats, plus both 2×1 formats for `LN` only. 1–2048 per axis. Pitched NPOT allowed; packed requires power-of-two X, Y and Z. |
 
 `RSXTexture.cpp` takes pitch from CONTROL3 bits 0–19 and depth from bits
 20–31 **only for 3D**. Depth one still needs a 3D binding. Reject zero
 depth, mixed cube/3D, 1D and all other low bytes. No 3D DXT: the core's
 volume path in `Common/TextureUtils.cpp` distinguishes Nvidia VTC from
-planar blocks. Do not assume a slice layout for these or 2×1 volume blocks.
+planar blocks. Packed 2×1 volumes also stay rejected pending confirmation
+of the block order across Z. X16, Y16_X16 and float channels cannot in
+general round-trip through BGRA8; HILO needs separate block/remap handling.
 `Utils/rsx_utils.cpp` checks mapped main-memory IO pages, not consecutive
 effective addresses. Main-memory snapshots still need mapping, tiling,
 reservation and unmap handling; an IO offset is never a local address.
@@ -249,7 +254,11 @@ reservation and unmap handling; an IO offset is never a local address.
   Use the base channel mapping in `VK/VKFormats.cpp` and the byte order in
   `Common/TextureUtils.cpp`. In particular, the two shared-channel formats
   are **not** a YUV-to-RGB conversion. Require a complete pair even at an odd
-  right edge; discard only its invisible second pixel.
+  right edge; discard only its invisible second pixel. For `LN` 2×1 volumes,
+  follow `copy_decoded_rb_rg_block`: each mip has height × depth pitched
+  rows, with pairs restarting at each row. Copy both 8-bit red values and
+  shared B/G without quantization. Use the existing 3D upload, sampler,
+  CONTROL1 remap and cache keys; the source format distinguishes byte orders.
 - Morton is X-bit first as in `Utils/image_utils.hpp`. For 2D and cube faces accept complete runs
   of square tiles: the shorter axis must be a power of two and divide the
   longer one. The low bits interleave inside the square; remaining long-axis
@@ -327,6 +336,10 @@ reservation and unmap handling; an IO offset is never a local address.
   A single-level image keeps only the within-level filter. Decode unsigned
   4.8 min/max LOD from CONTROL0 bits 19–30 and 7–18, reject inverted ranges,
   and cap each at the last level. No convolution, sampler bias or generation.
+  Like `VKDraw.cpp`, consider `Texture LOD Bias Addend` only for mip filters
+  with more than one effective level. `fragment_texture::bias()` includes
+  this setting, but Metal has no matching sampler bias here. Reject a nonzero
+  addend for those bindings, even on a cache hit. TXB's instruction bias is separate.
 - The canonical FP key and hash include only **referenced** texture types.
   Changing 2D/cube/3D at a used unit changes the function and thus PSO;
   dimensions in texels, addresses, remaps and sampler values are not shader state.
@@ -442,12 +455,24 @@ functions on demand. No bundled library or newer deployment target is required.
 
 ## Device validation and remaining work
 
+Texture TODOs toward gameplay:
+
+- Build on Apple and capture the local-memory triangle below on iPadOS 15.6.
+  Verify sampling, mip selection, remaps, upload reuse and rejection/recovery.
+- Validate cube seams, volume slice order, gradients and anisotropy against
+  guest patterns. Check coherency under DMA, cache pressure and GPU writes.
+- Resolve packed pair and VTC layouts, render-target sampling and mapped-memory
+  coherency before accepting those inputs. Keep unsupported draws gated.
+- Add verified border/mirror-once, bias, alpha kill, gamma, expansion, signed
+  conversion, 1D and vertex sampling. Wider formats need a precision-safe path.
+
 Run `python3 ios/tests/test_metal_renderer.py -v` on a C++20 host. This exercises
 selection, layout, clipping, byte order, scaling, surface keys, guest tags,
 eviction, clear masks, golden MSL, opcode and malformed-input rejection,
 constant packing, attribute conversion, index expansion, register gating,
 texture decoding, rectangular and volume Morton order, cube face strides,
-mip depths and offsets, LOD clamps, all low-word remap encodings, anisotropy,
+mip depths and offsets, pitched pair volumes, LOD clamps and bias rejection,
+all low-word remap encodings, anisotropy,
 typed TXD operands, mixed texture types, transfer
 regions, readback byte order, guest changes, sampler keys, sparse
 bindings, mock compile failures and pipeline keys, not the Apple SDK, VM or GPU.
@@ -528,6 +553,14 @@ typed functions, remaps, samplers and PSO reuse. Try a non-square cube,
 missing final face byte, zero depth, packed NPOT volume, VTC, main memory
 or a missing gradient lane. Expect no geometry pass for a referenced failure,
 no effect for an unused unit and recovery on the next supported draw.
+
+For 3×2×4 shared-channel volumes set `FORMAT=0x0002AD39` then `0x0002AE39`,
+`IMAGE_RECT=0x00030002`, `CONTROL3=0x0040000C`. Write the same colors in
+each byte order with distinct slices. Check 24-byte source planes at level 0,
+then 1×1×2 pairs at 96 and 108 (112-byte span). Verify odd-edge clipping,
+opaque alpha and `CONTROL1=0xAA6C` R/B exchange. Change only the last plane.
+Try a missing final byte, packed pairs or nonzero configured bias with
+`FILTER=0x02060000`; expect no geometry, then recovery after restoring state.
 
 Blit the cleared/drawn 64×64 target to a different pitched local buffer via
 NV3089. Test 1:1 and `DS_DX=DT_DY=0x00080000` (2×) with ZOH, a nonzero

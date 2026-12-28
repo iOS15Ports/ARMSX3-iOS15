@@ -557,9 +557,10 @@ struct MTLGSRender::metal_state
 		state fp{stage::fragment, 0, regs.shader_control() & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS |
 			CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL), regs.texcoord_control_mask()};
 		const u32 aniso_override = g_cfg.video.strict_rendering_mode ? 0 : g_cfg.video.anisotropic_level_override.get();
+		const auto lod_bias_addend = static_cast<float>(g_cfg.video.texture_lod_bias.get());
 		for (u32 index = 0; index < draw.units.size(); ++index)
 		{
-			if (const auto binding = mtl::texture::describe(regs, index, local_size, aniso_override))
+			if (const auto binding = mtl::texture::describe(regs, index, local_size, aniso_override, lod_bias_addend))
 			{
 				draw.units[index].binding = *binding;
 				fp.textures[index] = binding->image.dimension;

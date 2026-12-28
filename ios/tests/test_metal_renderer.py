@@ -774,9 +774,16 @@ void test_registers()
 	const auto chain = describe(regs, unit, 28);
 	assert(chain && chain->image.levels == 2 && chain->sampler.mip == mip_filter::linear);
 	assert(chain->sampler.min_lod == 128 && chain->sampler.max_lod == 256 && !describe(regs, unit, 27));
+	assert(!describe(regs, unit, 28, 0, -0.5f));
+	raw[NV4097_SET_TEXTURE_FILTER + offset] = 0x1030000;
+	assert(!describe(regs, unit, 28, 0, 1.f));
+	raw[NV4097_SET_TEXTURE_FILTER + offset] = 0x1020000;
+	assert(describe(regs, unit, 28, 0, 1.f));
+	raw[NV4097_SET_TEXTURE_FILTER + offset] = 0x2052000;
 	raw[NV4097_SET_TEXTURE_FORMAT + offset] = 0xffffa529;
 	assert(describe(regs, unit, 28)->image == chain->image);
 	raw[NV4097_SET_TEXTURE_FORMAT + offset] = 0x0001a529;
+	assert(describe(regs, unit, 20, 0, -0.5f));
 	for (u32 pitch : {0, 4, 9, 16388})
 	{
 		raw[NV4097_SET_TEXTURE_CONTROL3 + unit] = pitch;
@@ -801,7 +808,7 @@ void test_registers()
 		raw[NV4097_SET_TEXTURE_FORMAT + offset] ^= 0x14;
 		raw[NV4097_SET_TEXTURE_CONTROL3 + unit] |= 2 << 20;
 		const auto volume = describe(regs, unit, 1024);
-		assert(bool(volume) == ((format < 0x86 || format > 0x88) && format != 0x8d && format != 0x8e));
+		assert(bool(volume) == ((format < 0x86 || format > 0x88) && (layout || (format != 0x8d && format != 0x8e))));
 	}
 }
 
@@ -1247,6 +1254,66 @@ void test_shared_pairs()
 	}
 }
 
+void test_pitched_pair_volumes()
+{
+	constexpr auto volume = texture_dimension_3d;
+	constexpr image_key huge{base, 16384, 1, 2048, CELL_GCM_TEXTURE_COMPRESSED_B8R8_G8R8, false, 1, volume, 129};
+	static_assert(huge.source_bytes() > 0xffffffffu && !huge.valid(mtl::scanout::max_local_bytes));
+	rsx::rsx_state regs;
+	auto& raw = regs.registers;
+	raw.fill(0);
+	constexpr u32 unit = 5, offset = unit * 8;
+	raw[NV4097_SET_TEXTURE_IMAGE_RECT + offset] = 0x30002;
+	raw[NV4097_SET_TEXTURE_CONTROL0 + offset] = 0x80060000;
+	raw[NV4097_SET_TEXTURE_CONTROL1 + offset] = 0xaa6c;
+	raw[NV4097_SET_TEXTURE_ADDRESS + offset] = 0x010303;
+	raw[NV4097_SET_TEXTURE_FILTER + offset] = 0x02060000;
+	cache<int> images;
+	int uploads = 0;
+	for (u32 format : {0x0002ad39u, 0x0002ae39u})
+	{
+		raw[NV4097_SET_TEXTURE_FORMAT + offset] = format;
+		for (u32 pitch : {0, 4, 10, 16388})
+		{
+			raw[NV4097_SET_TEXTURE_CONTROL3 + unit] = (4 << 20) | pitch;
+			assert(!describe(regs, unit, 65536));
+		}
+		raw[NV4097_SET_TEXTURE_CONTROL3 + unit] = 0x0040000c;
+		const auto binding = describe(regs, unit, 112);
+		assert(binding && !describe(regs, unit, 111) && binding->sampler.wrap_r == rsx::texture_wrap_mode::wrap);
+		assert((binding->remap == channel_map{2, 1, 0, 3}));
+		const auto& image = binding->image;
+		const auto chain = image.layout();
+		assert(image.dimension == volume && image.depth == 4 && image.levels == 2 && image.pitch == 12);
+		assert(chain.source_bytes == 112 && chain.decoded_bytes == 104 && chain.levels[0].upload_image_bytes() == 24);
+		assert(chain.levels[1].depth == 2 && chain.levels[1].pitch == 12 && chain.levels[1].source_offset == 96);
+		assert(chain.levels[1].decoded_offset == 96 && chain.levels[1].upload_image_bytes() == 4);
+		std::array<u8, 112> source;
+		source.fill(0xcd);
+		std::array<u8, 104> output{}, expected{};
+		u32 dst = 0;
+		for (u8 row = 0; row < 10; ++row)
+		{
+			const std::array<u8, 8> pairs = format == 0x0002ad39 ?
+				std::array<u8, 8>{row, 33, 22, 44, 55, 66, 77, 88} : std::array<u8, 8>{33, row, 44, 22, 66, 55, 88, 77};
+			const std::array<u8, 12> pixels{row,22,33,255, row,22,44,255, 55,77,66,255};
+			std::copy_n(pairs.begin(), row < 8 ? 8 : 4, source.data() + row * 12);
+			std::copy_n(pixels.begin(), row < 8 ? 12 : 4, expected.data() + dst);
+			dst += row < 8 ? 12 : 4;
+		}
+		assert(!decode_bgra(image, std::span(source).first(111), output));
+		assert(!decode_bgra(image, source, std::span(output).first(103)));
+		assert(decode_bgra(image, source, output) && output == expected);
+		const auto load = [&]() { return get_or_upload(images, image, source, [&](auto, auto) { return std::pair{++uploads, 104}; }); };
+		const int first = load();
+		assert(first && load() == first);
+		++source[108];
+		assert(load() == first + 1);
+		images.invalidate(base + 111, base + 112);
+		assert(!images.find(image));
+	}
+}
+
 void test_dxt()
 {
 	image_key image{base, 24, 5, 5, CELL_GCM_TEXTURE_COMPRESSED_DXT1, false};
@@ -1338,6 +1405,7 @@ int main()
 	test_color_formats();
 	test_morton_mips();
 	test_shared_pairs();
+	test_pitched_pair_volumes();
 	test_dxt();
 	test_cache();
 }
