@@ -416,13 +416,13 @@ def behaviour_problems(header_text, product, kotlin_text=None):
             problems.append("missing: with no database {0} known={1} added={2} changed the product text".format(serial, known, added))
 
     known, added, text = results.get(FLOW, (0, 0, ""))
-    if not known or added != 1 or "  Frame limit: Auto\n" not in (section(text, "Video") or "") or '  Renderer: "Vulkan"\n' not in text:
-        problems.append("flow: flOw known={0} added={1} is not exactly `Frame limit: Auto`".format(known, added))
+    if not known or added != 1 or "  Frame limit: Auto\n" not in (section(text, "Video") or "") or "Renderer:" in (section(text, "Video") or ""):
+        problems.append("flow: flOw known={0} added={1} is not exactly `Frame limit: Auto` with no forced Renderer".format(known, added))
 
     _, added, text = by_name.get("product.yml", (0, 0, ""))
     video = section(text, "Video") or ""
-    if "OpenGL" in text or video.count("Renderer:") != 1 or "  Write Color Buffers: true\n" not in video:
-        problems.append("product: an entry's `Renderer` displaced the product's, or its other key was lost")
+    if "OpenGL" in text or "Renderer:" in video or "  Write Color Buffers: true\n" not in video:
+        problems.append("product: an entry's `Renderer` reached the override, or its other key was lost")
 
     _, added, text = by_name.get("filter.yml", (0, 0, ""))
     if "Nonexistent Key" in text or added != 1:
@@ -445,12 +445,13 @@ class RealFiles(unittest.TestCase):
     def test_product_pins_the_os_scheduler(self):
         self.assertIn('  Thread Scheduler Mode: "Operating System"\n', section(product_text(read(RENDER)), "Core") or "")
 
-    def test_only_metal_builds_unlock_the_video_renderer(self):
+    def test_video_renderer_is_never_forced(self):
+        # Vulkan is the default, Metal selectable: the product file must not lock the row.
         render = read(RENDER)
-        self.assertIn('  Renderer: "Vulkan"\n', section(product_text(render), "Video") or "")
-        product = product_text(render, metal=True)
-        self.assertNotIn("Renderer:", section(product, "Video") or "")
-        self.assertIn('  Renderer: "Cubeb"\n', section(product, "Audio") or "")
+        for metal in (False, True):
+            product = product_text(render, metal=metal)
+            self.assertNotIn("Renderer:", section(product, "Video") or "")
+            self.assertIn('  Renderer: "Cubeb"\n', section(product, "Audio") or "")
 
 
 class Mutations(unittest.TestCase):

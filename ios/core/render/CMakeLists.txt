@@ -31,3 +31,9 @@ target_link_libraries(armsx3_ios_render PUBLIC
 target_compile_definitions(armsx3_ios_render PRIVATE
     ARMSX3_COMPILER_ID="${CMAKE_CXX_COMPILER_ID}"
 )
+
+# Metal is selectable on Apple builds; state it here so a cached object or a narrowed
+# rpcs3_emu interface cannot silently drop the renderer choice from Settings.
+if(APPLE)
+    target_compile_definitions(armsx3_ios_render PRIVATE HAVE_METAL=1)
+endif()

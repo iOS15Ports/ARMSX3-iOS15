@@ -469,6 +469,8 @@ namespace armsx3::ios_render
 		}
 
 		// One Core: key, since a duplicate YAML key silently undoes the override; these keys are applied last and the settings engine cannot change them.
+		// Video Renderer is never forced here: Vulkan is the cfg/default renderer, Metal stays selectable in Settings.
+		// The empty Video section lets title fixes merge under it.
 		std::fputs(
 			"Core:\n"
 #ifdef LLVM_AVAILABLE
@@ -479,10 +481,7 @@ namespace armsx3::ios_render
 			"  SPU Decoder: \"Interpreter (static)\"\n"
 #endif
 			"  Thread Scheduler Mode: \"Operating System\"\n"
-#ifndef HAVE_METAL
 			"Video:\n"
-			"  Renderer: \"Vulkan\"\n"
-#endif
 			"Audio:\n"
 			"  Renderer: \"Cubeb\"\n"
 			"  Audio Channel Layout: \"Stereo\"\n",

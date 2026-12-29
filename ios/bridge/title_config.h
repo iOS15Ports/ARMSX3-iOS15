@@ -332,7 +332,7 @@ namespace armsx3::bridge::title_config
 					else
 					{
 						it.k = item::kind::block;
-						if (!parse_items(ls, i, indent, it.children) || it.children.empty())
+						if (!parse_items(ls, i, indent, it.children)) // an empty block (Video:) merges title fixes under it
 						{
 							return false;
 						}
@@ -419,6 +419,11 @@ namespace armsx3::bridge::title_config
 	// Ported from the Android app's deny lists; both measurements are Android's, not an iPhone's.
 	inline bool denied_on_ios(const item& leaf)
 	{
+		// The player's Vulkan/Metal choice in Settings wins over any title entry.
+		if (leaf.key == "Renderer")
+		{
+			return true;
+		}
 		if (leaf.key == "Max SPURS Threads")
 		{
 			return true;

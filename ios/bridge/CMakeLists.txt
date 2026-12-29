@@ -73,3 +73,9 @@ target_compile_definitions(armsx3_bridge PRIVATE
 target_compile_options(armsx3_bridge PRIVATE
     -Werror=reorder
 )
+
+# Metal is selectable on Apple builds; state it here so a cached object or a narrowed
+# rpcs3_emu interface cannot silently drop the renderer choice from Settings.
+if(APPLE)
+    target_compile_definitions(armsx3_bridge PRIVATE HAVE_METAL=1)
+endif()
