@@ -241,6 +241,9 @@ namespace
 		{"Input/Output@@Camera type", "PS Eye"},
 		// Shader interpreter off, Android's default: in cold boots on the Mac it was equal or better every time.
 		{"Video@@Shader Mode", "Async Recompiler (multi-threaded)"},
+#if defined(HAVE_METAL) && TARGET_OS_IPHONE
+		{"Video@@Renderer", "Metal"}, // default Metal on iOS; seeded once, Vulkan remains selectable in Settings
+#endif
 	};
 
 	// The kill sites never call this, so Stop on a frozen or fatal game still runs; atomics only, for the main thread.
@@ -367,7 +370,11 @@ Rpcs3IOS_Status Rpcs3IOS_Initialize(void)
 #else
 	Emu.SetSupportedRenderers({video_renderer::null, video_renderer::vulkan});
 #endif
+#if defined(HAVE_METAL) && TARGET_OS_IPHONE
+	Emu.SetDefaultRenderer(video_renderer::metal);
+#else
 	Emu.SetDefaultRenderer(video_renderer::vulkan);
+#endif
 	Emu.SetDefaultGraphicsAdapter("Default");
 
 	// The core looks icons up in the config folder first; replacing a real folder is iOS only, on the Mac it is the developer's.

@@ -1318,7 +1318,8 @@ namespace armsx3::bridge::settings
 				continue;
 			}
 			const cfg::_base& leaf = *find_node(*probe, keys);
-			if (leaf.to_string() == default_of(defaults.get(), leaf, keys) && parse_into(*probe, keys, value) == outcome::ok)
+			const bool renderer_migration = path == "Video@@Renderer" && value == "Metal" && leaf.to_string() == "Vulkan";
+			if ((leaf.to_string() == default_of(defaults.get(), leaf, keys) || renderer_migration) && parse_into(*probe, keys, value) == outcome::ok)
 			{
 				seeded++;
 			}

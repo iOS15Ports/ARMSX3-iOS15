@@ -158,7 +158,7 @@ struct cfg_root : cfg::node
 		};
 
 #if defined(HAVE_VULKAN)
-		renderer_setting renderer{ this, "Renderer", video_renderer::vulkan, !renderer_setting::has_metal_view };
+		renderer_setting renderer{ this, "Renderer", renderer_setting::has_metal_view ? video_renderer::metal : video_renderer::vulkan, !renderer_setting::has_metal_view };
 #else
 		renderer_setting renderer{ this, "Renderer", video_renderer::opengl, !renderer_setting::has_metal_view };
 #endif
