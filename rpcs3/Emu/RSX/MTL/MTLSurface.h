@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MTLMemory.h"
+#include "MTLShader.h"
 #include "Emu/RSX/Core/RSXDrawState.h"
 #include "Emu/RSX/Core/RSXFrameBuffer.h"
 
@@ -349,10 +350,28 @@ namespace mtl
 	template <typename Resource>
 	using surface_cache = image_cache<surface_key, Resource>;
 
+	struct stencil_face
+	{
+		rsx::comparison_function func{};
+		u8 ref = 0, read_mask = 0, write_mask = 0;
+		rsx::stencil_op fail{}, zfail{}, zpass{};
+
+		constexpr bool writes() const
+		{
+			using enum rsx::stencil_op;
+			return write_mask && (fail != keep || zfail != keep || zpass != keep);
+		}
+
+		auto operator<=>(const stencil_face&) const = default;
+	};
+
 	struct depth_key
 	{
 		rsx::comparison_function compare = rsx::comparison_function::always;
 		bool write = false;
+		bool depth_test = false, stencil_test = false, two_sided = false;
+		stencil_face front{}, back{};
+		shader::alpha_test alpha{};
 
 		auto operator<=>(const depth_key&) const = default;
 	};
@@ -381,22 +400,28 @@ namespace mtl
 		auto operator<=>(const pipeline_key&) const = default;
 	};
 
-	template <typename Shader>
-	std::optional<pipeline_key> prepare_pipeline(const Shader& vertex, const Shader& fragment, const framebuffer& bound, u16 uploaded = 0)
+	constexpr std::optional<pipeline_key> prepare_targets(const framebuffer& bound)
 	{
-		if (!vertex.resource || !fragment.resource || !vertex.layout.vertex_inputs || vertex.layout.fragment_outputs ||
-			(fragment.layout.varyings & ~vertex.layout.varyings) || vertex.layout.texture_samplers || fragment.layout.texture_samplers != uploaded ||
-			fragment.layout.fragment_outputs != 1 || !bound[0].address || !bound[0].samples() ||
-			(bound.back().address && bound.back().aa != bound[0].aa))
+		if (!bound[0].address || !bound[0].samples() || (bound.back().address && bound.back().aa != bound[0].aa))
 			return std::nullopt;
 
 		pipeline_key key{};
-		key.vertex_shader = vertex.id;
-		key.fragment_shader = fragment.id;
-		key.vertex_inputs = vertex.layout.vertex_inputs;
 		key.colors[0] = bound[0].format();
 		key.depth = bound.back().format();
 		key.samples = bound[0].samples();
 		return key;
+	}
+
+	template <typename Shader>
+	bool bind_shaders(pipeline_key& key, const Shader& vertex, const Shader& fragment, u16 uploaded = 0)
+	{
+		if (!vertex.resource || !fragment.resource || !vertex.layout.vertex_inputs || vertex.layout.fragment_outputs ||
+			(fragment.layout.varyings & ~vertex.layout.varyings) || vertex.layout.texture_samplers || fragment.layout.texture_samplers != uploaded ||
+			fragment.layout.fragment_outputs != 1 || fragment.key.alpha() != key.depth_stencil.alpha)
+			return false;
+		key.vertex_shader = vertex.id;
+		key.fragment_shader = fragment.id;
+		key.vertex_inputs = vertex.layout.vertex_inputs;
+		return true;
 	}
 }

@@ -2,6 +2,7 @@
 
 #include "rpcs3_ios_abi_internal.h"
 #include "game_exit.h"
+#include "localized_strings.h"
 
 #if defined(__APPLE__)
 #include <os/log.h>
@@ -241,9 +242,12 @@ namespace
 		{"Input/Output@@Camera type", "PS Eye"},
 		// Shader interpreter off, Android's default: in cold boots on the Mac it was equal or better every time.
 		{"Video@@Shader Mode", "Async Recompiler (multi-threaded)"},
-#if defined(HAVE_METAL) && TARGET_OS_IPHONE
-		{"Video@@Renderer", "Metal"}, // default Metal on iOS; seeded once, Vulkan remains selectable in Settings
-#endif
+		// Presentation capped at the panel instead of rendering menus and light scenes unbounded:
+		// Adaptive vsync with an explicit 60 limit, so a missed frame does not halve the rate.
+		{"Video@@VSync Mode", "Adaptive"},
+		{"Video@@Frame limit", "60"},
+		// Half the GETLLAR spin: the SPU polls in the OS sooner, trading a little wake latency for power.
+		{"Core@@SPU GETLLAR Busy Waiting Percentage", "50"},
 	};
 
 	// The kill sites never call this, so Stop on a frozen or fatal game still runs; atomics only, for the main thread.
@@ -370,11 +374,7 @@ Rpcs3IOS_Status Rpcs3IOS_Initialize(void)
 #else
 	Emu.SetSupportedRenderers({video_renderer::null, video_renderer::vulkan});
 #endif
-#if defined(HAVE_METAL) && TARGET_OS_IPHONE
-	Emu.SetDefaultRenderer(video_renderer::metal);
-#else
 	Emu.SetDefaultRenderer(video_renderer::vulkan);
-#endif
 	Emu.SetDefaultGraphicsAdapter("Default");
 
 	// The core looks icons up in the config folder first; replacing a real folder is iOS only, on the Mac it is the developer's.
@@ -398,6 +398,13 @@ Rpcs3IOS_Status Rpcs3IOS_Initialize(void)
 		for (const auto& [path, value] : k_seed_defaults)
 		{
 			seeds.emplace_back(path, value);
+		}
+		// The guest's own system language follows the app's, so system dialogs and games
+		// that ask the console speak Chinese on a Chinese phone. Seeded like the rest:
+		// once, and only while it still holds the core's English default.
+		if (armsx3::bridge::preferred_chinese())
+		{
+			seeds.emplace_back("System@@Language", "Chinese (Simplified)");
 		}
 		armsx3::bridge::settings::seed_defaults(seeds);
 	}

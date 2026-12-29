@@ -3,6 +3,7 @@
 #include "Emu/RSX/gcm_enums.h"
 
 #include <array>
+#include <compare>
 #include <list>
 #include <span>
 #include <string>
@@ -15,6 +16,16 @@ namespace mtl::shader
 
 	enum class stage : u8 { vertex, fragment };
 
+	struct alpha_test
+	{
+		bool enabled = false;
+		rsx::comparison_function func = rsx::comparison_function::always;
+		u8 reference = 0;
+		bool round_output = false;
+
+		auto operator<=>(const alpha_test&) const = default;
+	};
+
 	struct state
 	{
 		stage type;
@@ -22,6 +33,7 @@ namespace mtl::shader
 		u32 fragment_control = 0;
 		u16 texcoord_2d = 0;
 		std::array<rsx::texture_dimension_extended, 16> textures{};
+		alpha_test alpha{};
 
 		bool operator==(const state&) const = default;
 	};
@@ -68,6 +80,7 @@ namespace mtl::shader
 		bool operator==(const program&) const = default;
 		u64 hash() const { return m_hash; }
 		stage type() const { return m_state.type; }
+		alpha_test alpha() const { return m_state.alpha; }
 		translation translate() const;
 	};
 

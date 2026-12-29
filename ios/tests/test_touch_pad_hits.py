@@ -205,14 +205,14 @@ def text_problems(hits, pad):
         problems.append("send: apply does not send exactly one snapshot per change")
 
     button = block(pad_code, r"struct\s+PadButton\b")
-    if "let pressed = PadTouches.shared.held.contains(control.button)" not in button \
+    if "let pressed = touches.held.contains(control.button)" not in button \
             or not re.search(r"\(pressed\s*\?", button):
         problems.append("highlight: PadButton does not draw a highlight from PadTouches.shared.held")
 
     if "isMultipleTouchEnabled = true" not in block(pad_code, r"override\s+init\(frame:"):
         problems.append("surface: PadTouchView is not multi-touch")
-    if ".background { PadTouchSurface() }" not in block(pad_code, r"struct\s+VirtualControllerView\b"):
-        problems.append("surface: the pad does not put PadTouchSurface() in its background")
+    if ".background { if touchSurface { PadTouchSurface() } }" not in block(pad_code, r"struct\s+VirtualControllerView\b"):
+        problems.append("surface: the pad does not put PadTouchSurface() in its background for the editor")
     if ".allowsHitTesting(false)" not in button or ".gesture(" in button:
         problems.append("surface: PadButton takes touches of its own")
 
@@ -306,7 +306,7 @@ class TheWiringGuardFailsOnAMutation(unittest.TestCase):
         self.assert_names(text_problems(self.hits, pad), "send")
 
     def test_mutation_highlight_never_drawn(self):
-        pad = self.edited(self.pad, "let pressed = PadTouches.shared.held.contains(control.button)", "let pressed = false")
+        pad = self.edited(self.pad, "let pressed = touches.held.contains(control.button)", "let pressed = false")
         self.assert_names(text_problems(self.hits, pad), "highlight")
 
     def test_mutation_surface_single_touch(self):

@@ -233,7 +233,10 @@ struct SettingsPage<Content: View>: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
+            // Lazy: long panes (renderer, search results) only build the
+            // section cards near the viewport instead of every row up front,
+            // which was the settings scroll hitch.
+            LazyVStack(spacing: 16) {
                 content
             }
             .padding(.horizontal)
@@ -294,6 +297,12 @@ struct SettingsScreen: View {
         // JIT and Device is not in a game's host, where nothing in it can change.
         paneCard(model.fromGameHost ? SettingsPane.managePanes.filter { $0 != .jitDevice } : SettingsPane.managePanes,
                  title: String(localized: "Manage"))
+        // Firmware download/install lives in setup step 4 and XMB System Update;
+        // the same one-tap action belongs here too. Not in a game's host:
+        // installing firmware under a running game is refused by the core.
+        if !model.fromGameHost {
+            FirmwareSettingsCard()
+        }
         OverlaySectionCard {
             OverlayToggleRow(controllerNavigationID: "settings.advanced", label: "Show advanced settings",
                              systemImage: "hammer", isOn: Binding(get: { model.showAdvanced }, set: { model.showAdvanced = $0 }))
@@ -352,6 +361,128 @@ struct SettingsScreen: View {
                 }
             }
         }
+    }
+}
+
+/// One-tap firmware download and install for Settings, mirroring setup
+/// step 4: the same official PlayStation URL, the same download delegate,
+/// and InstallModel doing the install, so behaviour cannot drift apart.
+@MainActor final class FirmwareSettingsModel: ObservableObject {
+    @Published private(set) var version: String?
+    @Published private(set) var downloading = false
+    @Published private(set) var installing = false
+    @Published private(set) var downloadProgress: Double?
+    @Published private(set) var result: String?
+    let installs = InstallModel()
+    private var downloadTask: Task<Void, Never>?
+
+    var jitOn: Bool { JitDeviceModel.shared.jitOn }
+    var busy: Bool { downloading || installing || installs.busy }
+
+    var statusText: String {
+        if installing { return String(localized: "Installing. Large packages can take a few minutes.") }
+        if downloading {
+            let percent = Int(((downloadProgress ?? 0) * 100).rounded())
+            return String(localized: "Downloading firmware… \(percent)%")
+        }
+        guard let version else { return "…" }
+        return version.isEmpty ? String(localized: "No firmware installed") : version
+    }
+
+    func refreshVersion() {
+        guard jitOn, version == nil else { return }
+        Task {
+            version = await withCheckedContinuation { continuation in
+                Rpcs3Bridge.firmwareVersion { version, status in
+                    continuation.resume(returning: status == 0 ? version : "")
+                }
+            }
+        }
+    }
+
+    func startDownload() {
+        guard jitOn, !busy else { return }
+        downloadTask = Task { await downloadAndInstall() }
+    }
+
+    func cancelDownload() { downloadTask?.cancel() }
+
+    private func downloadAndInstall() async {
+        downloading = true
+        downloadProgress = 0
+        result = nil
+        defer {
+            downloading = false
+            downloadProgress = nil
+            downloadTask = nil
+        }
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("PS3UPDAT.PUP")
+        try? FileManager.default.removeItem(at: temp)
+        do {
+            let delegate = FirmwareDownloadDelegate(destination: temp) { [weak self] progress in
+                Task { @MainActor in self?.downloadProgress = progress }
+            }
+            let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+            try await withTaskCancellationHandler {
+                try await delegate.download(FirmwareDownloadDelegate.officialURL, session: session)
+            } onCancel: {
+                delegate.cancel()
+            }
+            try Task.checkCancellation()
+            downloadProgress = 1
+            // Downloaded: install automatically, no second tap.
+            installing = true
+            await installs.install(urls: [temp])
+            installing = false
+            try? FileManager.default.removeItem(at: temp)
+            if let installed = installs.version { version = installed }
+            result = installs.rows.first?.result ?? installs.message ?? String(localized: "Firmware installed")
+        } catch is CancellationError {
+            try? FileManager.default.removeItem(at: temp)
+            result = String(localized: "Download cancelled.")
+        } catch let error as URLError where error.code == .cancelled {
+            try? FileManager.default.removeItem(at: temp)
+            result = String(localized: "Download cancelled.")
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            result = String(localized: "Download failed. Check your connection and try again, or install from a file.")
+        }
+        if let result { compatAccessibilityAnnouncement(result) }
+    }
+}
+
+struct FirmwareSettingsCard: View {
+    @StateObject private var firmware = FirmwareSettingsModel()
+
+    var body: some View {
+        OverlaySectionCard(title: String(localized: "Firmware")) {
+            if firmware.downloading {
+                OverlayActionRow(controllerNavigationID: "settings.firmware.downloading",
+                                 label: firmware.statusText, systemImage: "arrow.down.circle") {}
+                    .disabled(true)
+                if !firmware.installing {
+                    OverlayActionRow(controllerNavigationID: "settings.firmware.cancel",
+                                     label: "Cancel", systemImage: "xmark.circle") {
+                        firmware.cancelDownload()
+                    }
+                }
+            } else {
+                OverlayActionRow(controllerNavigationID: "settings.firmware.download",
+                                 label: "Download Firmware from PlayStation", systemImage: "arrow.down.circle",
+                                 trailingValue: firmware.statusText) {
+                    firmware.startDownload()
+                }
+                .disabled(!firmware.jitOn || firmware.busy)
+            }
+            Text(firmware.jitOn
+                 ? (firmware.result ?? String(localized: "Games need PS3 firmware. Download it from PlayStation, or install PS3UPDAT.PUP from a file."))
+                 : String(localized: "Firmware can be installed once JIT is on. Install it later from the library's Install screen."))
+                .font(.subheadline)
+                .foregroundStyle(OverlayTheme.textSecondary)
+                .overlayRowLabelInset()
+        }
+        .onAppear { firmware.refreshVersion() }
     }
 }
 
