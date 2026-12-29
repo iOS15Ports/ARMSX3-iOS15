@@ -7,7 +7,7 @@ draws are skipped, not handed to Vulkan. Unsupported shaders, textures and
 memory accesses can still leave frames blank, stale or incomplete. No screenshot
 readback or calls into Vulkan/MoltenVK.
 
-## Stage 10 status
+## Stage 11 status
 
 Wired in source; an Apple build and device validation are still required.
 Vulkan remains the iOS default. Choose **Settings → Renderer → Renderer →
@@ -16,6 +16,11 @@ per-game settings files store `Video` → `Renderer: Metal`, not the display
 label. The product override no longer pins Vulkan on Metal builds, and the
 title database cannot select a renderer. On iOS, old Null or OpenGL settings
 fall back to Vulkan. Switch back to Vulkan for gameplay.
+
+Stage 11 adds 8-bit export alpha tests, one- and two-sided Z24S8 stencil,
+VP address loads, indexed constants and selected vector predicates, and
+bounded FP repetitions with breaks. Dithering **still blocks draws**, including
+the RSX reset default. These are host-tested paths, not game compatibility claims.
 
 - `video_renderer::metal` is value 3. The config formatter supplies the parser
   and enum names. The RSX factory selects Metal only for an explicit request
@@ -43,7 +48,7 @@ fall back to Vulkan. Switch back to Vulkan for gameplay.
 | VP constants / FP code, vertex and index fetch | Transform store / local FP and geometry | No |
 | FP sampled images | 2D, cube, 3D | Same formats, dimensions, filters and mip layouts; contiguous, untiled mapping only |
 | Linear color | 1×, 2×, 4×; clear, draw, read flush | 1× only; clear, draw, read flush with a complete baseline |
-| Linear Z16 / Z24S8 | 1×, 2×, 4×; clear and depth test, no download | No |
+| Linear Z16 / Z24S8 | 1×, 2×, 4×; clear and depth test, Z24S8 stencil test/write, no download | No |
 | NV3089 | Single-sample or expanded MSAA source to single-sample guest bytes | No |
 | Display buffer | Single-sample or exact expanded color layout | No |
 | Native overlays | On the drawable only, after guest scanout | No guest-memory reads or writes |
@@ -225,16 +230,17 @@ is cached. This is a snapshot, not synchronization against concurrent writes.
 It uses the RSX program headers' field definitions and opcodes. FP words swap
 the bytes within each halfword; any literal source on a non-flow instruction,
 even on NOP, consumes **one** extra 16-byte slot. A complete END is mandatory.
-VP stays straight-line. FP accepts bounded conditional regions. Counts use named
+VP stays straight-line with masked predicates. FP accepts bounded conditional
+regions and loops. Counts use named
 opcode slots in `RSXVertexProgram.h` and `Assembler/FPOpcodes.h`, including
 NOP, excluding holes and the two emulator-only OR16 opcodes. They measure
 neither instruction variants nor game compatibility.
 
 | Engine | Accepted | Named slots |
 | --- | --- | --- |
-| VP vector | NOP, MOV, MUL, ADD, MAD, DP3, DPH, DP4, DST, MIN, MAX, FRC, FLR, SLT, SGE, SLE, SGT, SEQ, SNE, STR, SFL, SSG | 22/24 (91.67%) |
+| VP vector | NOP, MOV, MUL, ADD, MAD, DP3, DPH, DP4, DST, MIN, MAX, FRC, FLR, SLT, SGE, SLE, SGT, SEQ, SNE, STR, SFL, SSG, ARL | 23/24 (95.83%) |
 | VP scalar | NOP, MOV, RCP, RSQ, EX2, LG2, SIN, COS | 8/21 (38.10%) |
-| FP | NOP, MOV, MUL, ADD, MAD, DP2, DP2A, DP3, DP4, DST, MIN, MAX, FRC, FLR, SLT, SGE, SLE, SGT, SEQ, SNE, STR, SFL, LRP, DIV, RCP, RSQ, EX2, LG2, SIN, COS, PK2, UP2, DDX, DDY, TEX, TXP, TXD, TXL, TXB, IFE, KIL | 41/67 (61.19%) |
+| FP | NOP, MOV, MUL, ADD, MAD, DP2, DP2A, DP3, DP4, DST, MIN, MAX, FRC, FLR, SLT, SGE, SLE, SGT, SEQ, SNE, STR, SFL, LRP, DIV, RCP, RSQ, EX2, LG2, SIN, COS, PK2, UP2, DDX, DDY, TEX, TXP, TXD, TXL, TXB, IFE, KIL, LOOP, REP, BRK | 44/67 (65.67%) |
 
 - `rsx_vertex`: float4 `[[attribute(n)]]` for each used input 0–15. VP R0–31,
   direct constants 0–467, vector masks, swizzle, abs/negate, saturation and
@@ -245,7 +251,23 @@ neither instruction variants nor game compatibility.
   DPH dots `(src0.xyz, 1)` with src1. Scalar instructions consume swizzled
   source 2 X, splat the result, and use the scalar mask, temp and inverse
   result selector. Use the decompiler's positive floor of 1e-10 for scalar
-  RSQ and LG2. No scalar double write, dual issue, VP CC, branches or indexing.
+  RSQ and LG2. No scalar double write, dual issue or VP branches.
+- ARL writes A0/A1 from modified source 0. Use truncation toward zero as in
+  both executable `ivec4` conversions, not floor for negative fractions.
+  Require the selected lane on the latest ARL to that register: the decompiler
+  masks the write but the interpreter replaces the vector. No result write,
+  saturation or predicated ARL. For `index_const`, upload exactly c0–467 in
+  order (7,488 bytes), **including** direct constants at their real indices.
+  As in `RSXVertexPrologue.glsl`, wrap the base plus selected address at 512,
+  return zero for 468–511 and never read the extra transform-store rows. Guard
+  the signed conversion before indexing. Keep rejecting out-of-range direct
+  constants, missing address lanes and `index_input`; neither reference gives
+  an indexed temp fetch. Direct-only programs still use compact uploads.
+- Accept unconditional vector CC0/CC1-only updates with an update flag, no
+  result and no temp. An enabled nontrivial LT/EQ/GT predicate selects per
+  lane against the swizzled CC and preserves an already-written temp or
+  result. Reject undefined lanes, never-execute ALU, conditional scalar or
+  double writes, predicated CC updates and mixed CC/data destinations.
 - Enabled o1/o2 → COL0/1, o7–o15 → TEX0–8. The `varyings` mask and `[[user(vN)]]`
   use FP attribute numbers 1, 2 and 4–12. Partial varyings start at (0,0,0,1).
   FP clamps color inputs. A 2D coordinate override is accepted only when the
@@ -279,7 +301,17 @@ neither instruction variants nor game compatibility.
   instruction. Declare temporaries in function scope but intersect defined
   lanes at each join, including the bypass path. Reject DDX/DDY and implicit
   gradient TEX/TXP/TXB inside branches. Explicit TXD/TXL remain eligible.
-  LOOP/REP, jumps, calls, BRK and RET remain unsupported.
+- LOOP/REP use the same absolute word end targets and shared eight-region
+  depth limit. `FragmentProgramDecompiler.cpp` and `FragmentInterpreter.glsl`
+  test the entry predicate once and iterate `SRC1.rep_count` times. Enforce
+  **64 total encoded iterations** per program, no nested loops. The initial
+  counter and signed increment cannot affect these bodies: index-register
+  access stays rejected. Zero trips bypass the body. BRK tests `any` within
+  a loop, including inside IFE. Intersect defined lanes across exits, breaks
+  and possible bypasses; reject loss of entry lanes on a repeated back edge
+  (including R/H aliases). No implicit gradients inside loops. Reject empty,
+  crossing, unaligned, literal or past-END targets, stray breaks, jumps,
+  calls and RET. Never truncate a loop to fit the budget.
 - Both stages reserve `[[buffer(0)]]` when constants are used. Pack float4s
   in `constant_offsets` order, byte offsets into the transform constant file
   or the original FP snapshot (same halfword swap for FP data). Each draw
@@ -449,9 +481,31 @@ the following state, and successful pipeline creation and data uploads.
 | Arrays | Every used input must be enabled, local and backed by an array. Frequency 0/1, no modulo, stride zero repeats one value; otherwise stride must cover all lanes. Float32, float16, SNORM16, SINT16 and UNORM8 with 1–4 lanes; UINT8 with 4. No CMP or register fallback. |
 | Indices | Aligned local big-endian U16/U32. Apply `first` in elements, rebase to the minimum, use the RSX 20-bit base index for the vertex window. Reject raw indices above 20 bits or a wrapping window. Non-indexed ranges use `first` directly. |
 | Textures | No vertex sampling. The uploaded mask must exactly match the FP binding mask; zero for an untextured draw. See the fragment texture matrix. |
-| Targets | Linear A8R8G8B8 or A8B8G8R8 in slot A, sample/memory matrix above. Exact cached texture, RGB and all written channels already defined. Depth testing requires matching initialized Z16 or Z24S8 depth. No implicit clear/import or depth-only draws. |
+| Targets | Linear A8R8G8B8 or A8B8G8R8 in slot A, sample/memory matrix above. Exact cached texture, RGB and all written channels already defined. Require a matching clear for each tested depth/stencil aspect. No implicit clear/import or draws without color. |
 | Raster | Smooth filled faces, cull off/front/back, CW or CCW. Normal depth clip `[0,1]`, finite transform, zero surface and window origins, covering window clip of type zero, nonempty resolved scissor. No depth clamp, ignore-W, bounds, fill offset, polygon smoothing/stipple, point sprites, user planes or two-sided lighting. |
-| Output | Nonempty RGBA write mask. Blend off or ADD for both RGB and alpha with separate factors from zero, one, source alpha and its inverse. Depth off without a depth attachment, or any of the eight compares with writes on/off. Stencil testing, alpha test, logic ops, dithering, sRGB, alpha-to-coverage/one and partial sample masks are rejected. |
+| Output | Nonempty RGBA write mask. Blend off or ADD for both RGB and alpha with separate factors from zero, one, source alpha and its inverse. Reject logic ops, dithering, sRGB, alpha-to-coverage/one and partial sample masks. |
+| Alpha | Off or NEVER, LESS, EQUAL, LEQUAL, GREATER, NOTEQUAL, GEQUAL, ALWAYS on the exported alpha against the 8-bit reference. Independent of the color write mask. |
+| Depth | All eight compares, writes on/off on Z16 or Z24S8. With depth off, allow no attachment or stencil-only use of Z24S8 (depth ALWAYS, writes off). |
+| Stencil | Off or initialized Z24S8 stencil. All eight compares, separate 8-bit reference, read and write masks per face. Fail, depth-fail and pass each support KEEP, ZERO, REPLACE, saturating INCR/DECR, INVERT and wrapping INCR/DECR. |
+
+- `rsx_decode.h` selects the low byte of each mask/reference. Validate the
+  enables and active enums before conversion. Follow `VK/VKGSRender.cpp`
+  and `VK/VKDraw.cpp`: one-sided stencil copies the front face to **both**
+  descriptors; two-sided uses the back registers independently. Set both
+  references on each encoder, including cache hits. Preserve the existing
+  front winding. Undefined untested packed aspects need no load.
+- `VKFragmentProgram.cpp`, `GLSLCommon.cpp`, `RSXFragmentPrologue.glsl` and
+  `RSXROPEpilogue.glsl` define the export order. After all guest operations
+  and deferred KIL, clear the low 12 float mantissa bits, apply
+  `max(floor(fma(value, 255, 0.5)), 0)` and test before blending. With Alpha
+  Test on, Shader Precision Low rounds just the tested alpha; otherwise round
+  the full export, normalizing R0 in float or H0 through native half. Compare
+  float results in integral units (the common `/255` cancels); compare the
+  rounded half result against the normalized float reference. Do not clamp
+  values above one before the test. No forced early fragment tests.
+- `RSXCoreRenderer.cpp` decodes dither, but the Vulkan draw and ROP paths
+  provide no dither operation or explicit 8-bit exemption. Output rounding
+  is controlled by precision, not dither. This is not evidence for a no-op.
 
 - Compute vertex addresses with `get_vertex_offset_from_base` (28 bits),
   then bound each strided span through its last used byte in 64 bits. Copy
@@ -466,14 +520,19 @@ the following state, and successful pipeline creation and data uploads.
   Metal viewport and the core's viewport-clipped scissor intersected with
   the actual surface. Do not apply the viewport transform twice.
 - The 128-entry render pipeline map keys on both function IDs, packed input
-  mask, color/depth formats, sample count, write mask, blend, depth, cull and winding. It
-  caches failures too; a full map evicts its first ordered key. Depth state
-  has at most 16 compare/write combinations. Stencil is never modified.
+  mask, color/depth formats, sample count, write mask, blend, tests, cull and
+  winding. It caches failures too. Both it and the 128-entry depth/stencil
+  map include depth enable/compare/write, stencil enables and both full faces
+  (including references), and alpha enable/function/reference/rounding. Each
+  full map evicts its first ordered key. Alpha also keys the FP function;
+  reject a mismatch before preparing a PSO.
 - `end_draw()` rechecks the cache after taking a submission permit and
   applying invalidations, then checks the guest color tag. Load/store existing
   attachments, including packed stencil. Issue one `drawPrimitives` or
   `drawIndexedPrimitives`. Only a committed draw loses uniform-clear metadata
-  for written channels and writable depth. This also prevents a stale opaque
+  for written channels, writable depth and stencil where either face has a
+  nonzero write mask and a non-KEEP op. Alpha NEVER preserves all three.
+  This also prevents a stale opaque
   alpha fast path. A later mask that cannot preserve nonuniform contents
   still follows the Stage 3 discard rule.
 - Rejected draws and late failures use the core's no-op path so clause
@@ -582,7 +641,11 @@ regions, readback byte order, guest changes, sampler keys, sparse
 bindings, mock compile failures and pipeline keys. Stage 10 adds mixed-width
 aliasing, CC masks, branch targets and joins, discard ordering, derivatives,
 simulated IO tables and tiles, MSAA footprints, expanded writeback and overlay
-geometry/clipping. These tests do not run the Apple SDK, VM or GPU.
+geometry/clipping. Stage 11 exercises compare/op conversions with stand-in
+Metal enums, register masks, cache separation, aspect validity, alpha export
+ordering, VP addressing/predicates, the index helper with scalar stand-ins,
+and bounded loop exits and failures. These tests do not run the Apple SDK,
+VM or GPU or compile MSL.
 
 On Apple, enable Metal API Validation, GPU capture and RSX trace. Use the
 `test_color_triangle` pair in the host driver: MOV input 0 to position, MOV
@@ -676,6 +739,28 @@ Change just constants (same IDs, new pixels), then code or pipeline state
 truncated array, restart, a second range, unsupported target and missing
 clear. Expect throttled skips, **no geometry pass** for rejected cases and
 no stale draw on recovery. Stress more than 64 functions and 128 pipelines.
+
+### Stage 11 capture checks
+
+1. Keep dither off. Feed R0 and H0 alpha ramps around 0, 1/255, 127/255 and
+   1 to each compare on both color formats. Test both precision paths, RGB-only
+   writes, blending, and KIL followed by a derivative. Change only the reference
+   on consecutive draws. Inspect the generated MSL, PSO reuse and preserved
+   color, depth and stencil on discarded pixels.
+2. Clear Z24S8 to known bytes. Use opposite windings, then reverse front face.
+   Exercise stencil failure, depth failure and pass with distinct references
+   and complementary masks. Check clamp vs wrap at 0/255, one-sided mirroring,
+   zero write mask, stencil-only draws after an S-only clear, and depth-only
+   use preserving S. Repeat at 2× and 4×. Inspect a subsequent masked clear;
+   nonuniform bits must never be reconstructed from the old clear value.
+3. Load A0/A1 from fractional positive and negative inputs, address c467,
+   468, 511 and wrapped c0 and mix in a direct read. Change constants on a
+   cache hit. Check CC0/1 swizzles and preserved lanes against Vulkan.
+4. Run `test_loops` variants with a changing CC, conditional BRK, KIL and
+   explicit TXL/TXD. Inspect 0, 1 and 64 iterations. Try 65, an implicit TEX,
+   a jump into a literal, an undefined address, Z16 stencil, uninitialized S,
+   bad enums and reset dither. Confirm no draw commit, stale geometry or
+   fallback, then recover on the next valid draw. Stress both 128-entry maps.
 
 ### Stage 10 capture checks
 

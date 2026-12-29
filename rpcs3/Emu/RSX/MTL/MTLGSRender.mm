@@ -313,22 +313,67 @@ kernel void expand_samples(texture2d_ms<float, access::read> image [[texture(0)]
 		return [device newRenderPipelineStateWithDescriptor:descriptor error:error];
 	}
 
-	id<MTLDepthStencilState> make_depth_state(id<MTLDevice> device, mtl::depth_key key)
+	std::optional<MTLCompareFunction> metal_compare(rsx::comparison_function func)
 	{
-		MTLDepthStencilDescriptor* descriptor = [MTLDepthStencilDescriptor new];
-		if (!descriptor) return nil;
-		descriptor.depthWriteEnabled = key.write;
-		switch (key.compare)
+		using enum rsx::comparison_function;
+		switch (func)
 		{
-		case rsx::comparison_function::never: descriptor.depthCompareFunction = MTLCompareFunctionNever; break;
-		case rsx::comparison_function::less: descriptor.depthCompareFunction = MTLCompareFunctionLess; break;
-		case rsx::comparison_function::equal: descriptor.depthCompareFunction = MTLCompareFunctionEqual; break;
-		case rsx::comparison_function::less_or_equal: descriptor.depthCompareFunction = MTLCompareFunctionLessEqual; break;
-		case rsx::comparison_function::greater: descriptor.depthCompareFunction = MTLCompareFunctionGreater; break;
-		case rsx::comparison_function::not_equal: descriptor.depthCompareFunction = MTLCompareFunctionNotEqual; break;
-		case rsx::comparison_function::greater_or_equal: descriptor.depthCompareFunction = MTLCompareFunctionGreaterEqual; break;
-		case rsx::comparison_function::always: descriptor.depthCompareFunction = MTLCompareFunctionAlways; break;
-		default: return nil;
+		case never: return MTLCompareFunctionNever;
+		case less: return MTLCompareFunctionLess;
+		case equal: return MTLCompareFunctionEqual;
+		case less_or_equal: return MTLCompareFunctionLessEqual;
+		case greater: return MTLCompareFunctionGreater;
+		case not_equal: return MTLCompareFunctionNotEqual;
+		case greater_or_equal: return MTLCompareFunctionGreaterEqual;
+		case always: return MTLCompareFunctionAlways;
+		default: return std::nullopt;
+		}
+	}
+
+	std::optional<MTLStencilOperation> metal_stencil_op(rsx::stencil_op op)
+	{
+		using enum rsx::stencil_op;
+		switch (op)
+		{
+		case keep: return MTLStencilOperationKeep;
+		case zero: return MTLStencilOperationZero;
+		case replace: return MTLStencilOperationReplace;
+		case incr: return MTLStencilOperationIncrementClamp;
+		case decr: return MTLStencilOperationDecrementClamp;
+		case invert: return MTLStencilOperationInvert;
+		case incr_wrap: return MTLStencilOperationIncrementWrap;
+		case decr_wrap: return MTLStencilOperationDecrementWrap;
+		default: return std::nullopt;
+		}
+	}
+
+	MTLStencilDescriptor* make_stencil_face(const mtl::stencil_face& face)
+	{
+		const auto compare = metal_compare(face.func);
+		const auto fail = metal_stencil_op(face.fail), zfail = metal_stencil_op(face.zfail), zpass = metal_stencil_op(face.zpass);
+		MTLStencilDescriptor* descriptor = [MTLStencilDescriptor new];
+		if (!descriptor || !compare || !fail || !zfail || !zpass) return nil;
+		descriptor.stencilCompareFunction = *compare;
+		descriptor.stencilFailureOperation = *fail;
+		descriptor.depthFailureOperation = *zfail;
+		descriptor.depthStencilPassOperation = *zpass;
+		descriptor.readMask = face.read_mask;
+		descriptor.writeMask = face.write_mask;
+		return descriptor;
+	}
+
+	id<MTLDepthStencilState> make_depth_state(id<MTLDevice> device, const mtl::depth_key& key)
+	{
+		const auto compare = metal_compare(key.compare);
+		MTLDepthStencilDescriptor* descriptor = [MTLDepthStencilDescriptor new];
+		if (!descriptor || !compare) return nil;
+		descriptor.depthWriteEnabled = key.write;
+		descriptor.depthCompareFunction = *compare;
+		if (key.stencil_test)
+		{
+			descriptor.frontFaceStencil = make_stencil_face(key.front);
+			descriptor.backFaceStencil = make_stencil_face(key.back);
+			if (!descriptor.frontFaceStencil || !descriptor.backFaceStencil) return nil;
 		}
 		return [device newDepthStencilStateWithDescriptor:descriptor];
 	}
@@ -583,6 +628,14 @@ struct MTLGSRender::metal_state
 		ctx.draw_processor.fill_scale_offset_data(draw.viewport.data(), true);
 		if (!draw.region.x2 || !draw.region.y2 || !std::all_of(draw.viewport.begin(), draw.viewport.end(), [](float value) { return std::isfinite(value); }))
 			return skip_draw("empty region or invalid viewport");
+		auto targets = mtl::prepare_targets(bound);
+		if (!targets || !mtl::draw::configure_state(regs, *targets, g_cfg.video.shader_precision != gpu_preset_level::low))
+			return skip_draw("unsupported raster, depth/stencil, alpha or blend state");
+		draw.key = *targets;
+		auto* color = surfaces.find(bound[0]);
+		auto* depth = bound.back().address ? surfaces.find(bound.back()) : nullptr;
+		if (!color || !mtl::draw::can_load(draw.key, color->contents, depth ? &depth->contents : nullptr))
+			return skip_draw("attachments need a matching clear first");
 
 		const u32 start = regs.transform_program_start();
 		if (start >= regs.transform_program.size() / 4)
@@ -619,6 +672,7 @@ struct MTLGSRender::metal_state
 		const state vp{stage::vertex, regs.vertex_attrib_output_mask()};
 		state fp{stage::fragment, 0, regs.shader_control() & (CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS |
 			CELL_GCM_SHADER_CONTROL_DEPTH_EXPORT | RSX_SHADER_CONTROL_USES_KIL), regs.texcoord_control_mask()};
+		fp.alpha = draw.key.depth_stencil.alpha;
 		const u32 aniso_override = g_cfg.video.strict_rendering_mode ? 0 : g_cfg.video.anisotropic_level_override.get();
 		for (u32 index = 0; index < draw.units.size(); ++index)
 		{
@@ -634,14 +688,7 @@ struct MTLGSRender::metal_state
 		if (!vertex.resource) return skip_draw(vertex.error.c_str());
 		if (!fragment.resource) return skip_draw(fragment.error.c_str());
 		const u16 uploaded = upload_textures(ctx, draw, fragment.layout.texture_samplers);
-		const auto pair = mtl::prepare_pipeline(vertex, fragment, bound, uploaded);
-		if (!pair) return skip_draw("missing texture, sampler, attribute or unmatched stage inputs");
-		draw.key = *pair;
-		if (!mtl::draw::configure_state(regs, draw.key)) return skip_draw("unsupported raster, depth or blend state");
-		auto* color = surfaces.find(bound[0]);
-		auto* depth = bound.back().address ? surfaces.find(bound.back()) : nullptr;
-		if (!color || !mtl::draw::can_load(draw.key, color->contents, depth ? &depth->contents : nullptr))
-			return skip_draw("attachments need a matching clear first");
+		if (!mtl::bind_shaders(draw.key, vertex, fragment, uploaded)) return skip_draw("missing texture, sampler, attribute or unmatched stage inputs");
 
 		auto pipeline = pipelines.find(draw.key);
 		if (pipeline == pipelines.end())
@@ -656,10 +703,15 @@ struct MTLGSRender::metal_state
 		if (!draw.pipeline) return skip_draw("render pipeline unavailable");
 		if (depth)
 		{
-			auto& state = depth_states[draw.key.depth_stencil];
-			if (!state) state = make_depth_state(device, draw.key.depth_stencil);
-			if (!state) return skip_draw("depth state unavailable");
-			draw.depth = state;
+			auto state = depth_states.find(draw.key.depth_stencil);
+			if (state == depth_states.end())
+			{
+				id<MTLDepthStencilState> resource = make_depth_state(device, draw.key.depth_stencil);
+				if (!resource) return skip_draw("depth/stencil state unavailable");
+				if (depth_states.size() >= 128) depth_states.erase(depth_states.begin());
+				state = depth_states.emplace(draw.key.depth_stencil, resource).first;
+			}
+			draw.depth = state->second;
 		}
 		if (!upload_constants(draw.vertex_constants, stage::vertex, vertex.layout, std::as_bytes(std::span(regs.transform_constants))) ||
 			!upload_constants(draw.fragment_constants, stage::fragment, fragment.layout, std::as_bytes(words)))
@@ -1290,6 +1342,7 @@ bool MTLGSRender::end_draw()
 		auto* color = m_metal->surfaces.find(bound[0]);
 		auto* depth = draw.depth ? m_metal->surfaces.find(bound.back()) : nullptr;
 		if (!m_frame || !m_frame->shown() || !color || (draw.depth && !depth) ||
+			!mtl::draw::can_load(draw.key, color->contents, depth ? &depth->contents : nullptr) ||
 			!access_guest(*m_ctx, bound[0], [&] { return mtl::sample_color(bound[0].address, bound[0].expanded(), read_pixel) == color->tag; }))
 			return m_metal->skip_draw("inactive frame or changed attachments");
 		for (const auto& unit : draw.units)
@@ -1309,12 +1362,12 @@ bool MTLGSRender::end_draw()
 		if (depth)
 		{
 			pass.depthAttachment.texture = depth->texture;
-			pass.depthAttachment.loadAction = MTLLoadActionLoad;
+			pass.depthAttachment.loadAction = (depth->contents.defined & RSX_GCM_CLEAR_DEPTH_BIT) ? MTLLoadActionLoad : MTLLoadActionDontCare;
 			pass.depthAttachment.storeAction = MTLStoreActionStore;
 			if (draw.key.depth == mtl::pixel_format::depth32_stencil8)
 			{
 				pass.stencilAttachment.texture = depth->texture;
-				pass.stencilAttachment.loadAction = MTLLoadActionLoad;
+				pass.stencilAttachment.loadAction = (depth->contents.defined & RSX_GCM_CLEAR_STENCIL_BIT) ? MTLLoadActionLoad : MTLLoadActionDontCare;
 				pass.stencilAttachment.storeAction = MTLStoreActionStore;
 			}
 		}
@@ -1323,6 +1376,8 @@ bool MTLGSRender::end_draw()
 		if (!encoder) return m_metal->skip_draw("render encoder unavailable");
 		[encoder setRenderPipelineState:draw.pipeline];
 		if (draw.depth) [encoder setDepthStencilState:draw.depth];
+		const auto& tests = draw.key.depth_stencil;
+		if (tests.stencil_test) [encoder setStencilFrontReferenceValue:tests.front.ref backReferenceValue:tests.back.ref];
 		[encoder setFrontFacingWinding:draw.key.winding == rsx::front_face::cw ? MTLWindingClockwise : MTLWindingCounterClockwise];
 		if (draw.key.cull != rsx::cull_face{})
 			[encoder setCullMode:draw.key.cull == rsx::cull_face::front ? MTLCullModeFront : MTLCullModeBack];

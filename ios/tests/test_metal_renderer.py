@@ -516,9 +516,8 @@ void test_attributes()
 	assert(unpack_stream(ub256, 4, 0, colors, packed, 1, 0) && (packed[0] == attribute{255,127,0,64}));
 }
 
-void test_register_gate()
+void setup_registers(rsx::rsx_state& regs)
 {
-	rsx::rsx_state regs;
 	auto& raw = regs.registers;
 	raw[NV4097_SET_FRONT_POLYGON_MODE] = raw[NV4097_SET_BACK_POLYGON_MODE] = CELL_GCM_POLYGON_MODE_FILL;
 	raw[NV4097_SET_SURFACE_FORMAT] = CELL_GCM_SURFACE_A8R8G8B8;
@@ -529,6 +528,13 @@ void test_register_gate()
 	raw[NV4097_SET_ALPHA_FUNC] = CELL_GCM_ALWAYS;
 	raw[NV4097_SET_COLOR_MASK] = 0x1010101;
 	raw[NV4097_SET_SHADE_MODE] = CELL_GCM_SMOOTH;
+}
+
+void test_register_gate()
+{
+	rsx::rsx_state regs;
+	setup_registers(regs);
+	auto& raw = regs.registers;
 	pipeline_key key{};
 	assert(configure_state(regs, key) && key.winding == rsx::front_face::ccw && key.color_mask == 0xf0);
 	for (u32 count : {2, 3, 4})
@@ -563,7 +569,7 @@ void test_register_gate()
 	raw[NV4097_SET_SURFACE_COLOR_AOFFSET] += 4;
 	assert(!can_bind(layout, framebuffer_keys(layout, regs), 0, 65536));
 	for (u32 reg : {NV4097_SET_DITHER_ENABLE, NV4097_SET_STENCIL_TEST_ENABLE, NV4097_SET_DEPTH_BOUNDS_TEST_ENABLE,
-		NV4097_SET_ALPHA_TEST_ENABLE, NV4097_SET_LOGIC_OP_ENABLE, NV4097_SET_POLY_OFFSET_FILL_ENABLE, NV4097_SET_DEPTH_TEST_ENABLE})
+		NV4097_SET_LOGIC_OP_ENABLE, NV4097_SET_POLY_OFFSET_FILL_ENABLE, NV4097_SET_DEPTH_TEST_ENABLE})
 	{
 		raw[reg] = 1;
 		assert(!configure_state(regs, key));
@@ -595,6 +601,142 @@ void test_register_gate()
 	assert(!configure_state(regs, key));
 }
 
+void test_output_gate()
+{
+	rsx::rsx_state regs;
+	setup_registers(regs);
+	auto& raw = regs.registers;
+	pipeline_key key{};
+	raw[NV4097_SET_ALPHA_TEST_ENABLE] = 1;
+	raw[NV4097_SET_ALPHA_REF] = 0x12345680;
+	for (u32 format : {CELL_GCM_SURFACE_A8R8G8B8, CELL_GCM_SURFACE_A8B8G8R8})
+	{
+		raw[NV4097_SET_SURFACE_FORMAT] = format;
+		for (u32 func = 0; func < 8; ++func)
+		{
+			raw[NV4097_SET_ALPHA_FUNC] = func;
+			assert(configure_state(regs, key, true));
+			const auto& alpha = key.depth_stencil.alpha;
+			assert(alpha.enabled && alpha.round_output && alpha.reference == 128 && regs.alpha_ref() == 128.f / 255.f);
+			assert(alpha.func == static_cast<rsx::comparison_function>(CELL_GCM_NEVER + func));
+			raw[NV4097_SET_ALPHA_FUNC] |= CELL_GCM_NEVER;
+			assert(configure_state(regs, key) && !alpha.round_output);
+		}
+	}
+	raw[NV4097_SET_SURFACE_FORMAT] = CELL_GCM_SURFACE_F_W16Z16Y16X16;
+	assert(!configure_state(regs, key));
+	raw[NV4097_SET_SURFACE_FORMAT] = CELL_GCM_SURFACE_A8R8G8B8;
+	raw[NV4097_SET_STENCIL_TEST_ENABLE] = raw[NV4097_SET_DEPTH_MASK] = 1;
+	raw[NV4097_SET_STENCIL_FUNC_REF] = 0x123;
+	raw[NV4097_SET_STENCIL_FUNC_MASK] = 0x1f0;
+	raw[NV4097_SET_STENCIL_MASK] = 0x10f;
+	raw[NV4097_SET_BACK_STENCIL_FUNC] = ~0u;
+	assert(!configure_state(regs, key));
+	key.depth = pixel_format::depth32;
+	assert(!configure_state(regs, key));
+	key.depth = pixel_format::depth32_stencil8;
+	const auto& tests = key.depth_stencil;
+	const u32 ops[] = {CELL_GCM_KEEP, CELL_GCM_ZERO, CELL_GCM_REPLACE, CELL_GCM_INCR, CELL_GCM_DECR, CELL_GCM_INVERT, CELL_GCM_INCR_WRAP, CELL_GCM_DECR_WRAP};
+	for (u32 index = 0; index < 8; ++index)
+	{
+		raw[NV4097_SET_STENCIL_FUNC] = CELL_GCM_NEVER + index;
+		raw[NV4097_SET_STENCIL_OP_FAIL] = ops[index];
+		raw[NV4097_SET_STENCIL_OP_ZFAIL] = ops[(index + 1) % 8];
+		raw[NV4097_SET_STENCIL_OP_ZPASS] = ops[(index + 2) % 8];
+		assert(configure_state(regs, key) && tests.stencil_test && !tests.two_sided && tests.front == tests.back);
+		assert(!tests.depth_test && !tests.write && tests.compare == rsx::comparison_function::always);
+		assert(tests.front.func == regs.stencil_func() && tests.front.ref == 0x23 && tests.front.read_mask == 0xf0 && tests.front.write_mask == 0x0f);
+		assert(tests.front.fail == regs.stencil_op_fail() && tests.front.zfail == regs.stencil_op_zfail() && tests.front.zpass == regs.stencil_op_zpass());
+	}
+	raw[NV4097_SET_TWO_SIDED_STENCIL_TEST_ENABLE] = 1;
+	assert(!configure_state(regs, key));
+	raw[NV4097_SET_BACK_STENCIL_FUNC] = CELL_GCM_GREATER;
+	raw[NV4097_SET_BACK_STENCIL_FUNC_REF] = 0x1cc;
+	raw[NV4097_SET_BACK_STENCIL_FUNC_MASK] = 0x5a;
+	raw[NV4097_SET_BACK_STENCIL_MASK] = 0x81;
+	raw[NV4097_SET_BACK_STENCIL_OP_FAIL] = CELL_GCM_REPLACE;
+	raw[NV4097_SET_BACK_STENCIL_OP_ZFAIL] = CELL_GCM_INCR_WRAP;
+	raw[NV4097_SET_BACK_STENCIL_OP_ZPASS] = CELL_GCM_INVERT;
+	assert(configure_state(regs, key) && tests.two_sided && tests.front != tests.back);
+	assert(tests.back.func == rsx::comparison_function::greater && tests.back.ref == 0xcc && tests.back.read_mask == 0x5a && tests.back.write_mask == 0x81);
+	assert(tests.back.fail == rsx::stencil_op::replace && tests.back.zfail == rsx::stencil_op::incr_wrap && tests.back.zpass == rsx::stencil_op::invert);
+	surface_contents color{0xf0, 0xf0}, depth{1, 1};
+	assert(!can_load(key, color, nullptr) && !can_load(key, color, &depth));
+	depth.defined = depth.uniform = RSX_GCM_CLEAR_STENCIL_BIT;
+	assert(can_load(key, color, &depth));
+	raw[NV4097_SET_DEPTH_TEST_ENABLE] = 1;
+	raw[NV4097_SET_DEPTH_FUNC] = CELL_GCM_LESS;
+	assert(configure_state(regs, key) && tests.depth_test && tests.write && !can_load(key, color, &depth));
+	depth.defined = depth.uniform = RSX_GCM_CLEAR_DEPTH_STENCIL_MASK;
+	assert(can_load(key, color, &depth));
+	raw[NV4097_SET_ALPHA_FUNC] = CELL_GCM_NEVER;
+	assert(configure_state(regs, key));
+	mark_written(key, color, &depth);
+	assert(color.uniform == 0xf0 && depth.uniform == 3);
+	raw[NV4097_SET_ALPHA_FUNC] = CELL_GCM_ALWAYS;
+	for (u32 reg : {NV4097_SET_ALPHA_TEST_ENABLE, NV4097_SET_STENCIL_TEST_ENABLE, NV4097_SET_TWO_SIDED_STENCIL_TEST_ENABLE,
+		NV4097_SET_ALPHA_FUNC, NV4097_SET_STENCIL_FUNC, NV4097_SET_BACK_STENCIL_FUNC, NV4097_SET_STENCIL_OP_FAIL,
+		NV4097_SET_STENCIL_OP_ZFAIL, NV4097_SET_STENCIL_OP_ZPASS, NV4097_SET_BACK_STENCIL_OP_FAIL,
+		NV4097_SET_BACK_STENCIL_OP_ZFAIL, NV4097_SET_BACK_STENCIL_OP_ZPASS, NV4097_SET_DITHER_ENABLE})
+	{
+		const auto saved = std::exchange(raw[reg], ~0u);
+		assert(!configure_state(regs, key));
+		raw[reg] = saved;
+	}
+	assert(configure_state(regs, key));
+	const auto separate = [&](depth_key changed)
+	{
+		auto other = key;
+		other.depth_stencil = changed;
+		assert((changed < tests || tests < changed) && (other < key || key < other));
+	};
+	auto changed = tests;
+	changed.alpha.enabled = false; separate(changed);
+	changed = tests; changed.alpha.reference++; separate(changed);
+	changed = tests; changed.alpha.func = rsx::comparison_function::less; separate(changed);
+	changed = tests; changed.alpha.round_output = true; separate(changed);
+	changed = tests; changed.depth_test = false; separate(changed);
+	changed = tests; changed.stencil_test = false; separate(changed);
+	changed = tests; changed.two_sided = false; separate(changed);
+	for (auto member : {&depth_key::front, &depth_key::back})
+	{
+		changed = tests; (changed.*member).ref++; separate(changed);
+		changed = tests; (changed.*member).read_mask++; separate(changed);
+		changed = tests; (changed.*member).write_mask++; separate(changed);
+		changed = tests; (changed.*member).func = rsx::comparison_function::equal; separate(changed);
+		for (auto op : {&stencil_face::fail, &stencil_face::zfail, &stencil_face::zpass})
+		{
+			changed = tests; (changed.*member).*op = rsx::stencil_op::decr; separate(changed);
+		}
+	}
+	raw[NV4097_SET_DEPTH_MASK] = raw[NV4097_SET_STENCIL_MASK] = 0;
+	raw[NV4097_SET_BACK_STENCIL_OP_FAIL] = raw[NV4097_SET_BACK_STENCIL_OP_ZFAIL] = raw[NV4097_SET_BACK_STENCIL_OP_ZPASS] = CELL_GCM_KEEP;
+	assert(configure_state(regs, key));
+	mark_written(key, color, &depth);
+	assert(depth.uniform == 3);
+	raw[NV4097_SET_BACK_STENCIL_OP_ZFAIL] = CELL_GCM_ZERO;
+	assert(configure_state(regs, key));
+	mark_written(key, color, &depth);
+	assert(depth.uniform == 1 && depth.defined == 3);
+	rsx::clear_state clear{};
+	clear.mask = RSX_GCM_CLEAR_STENCIL_BIT;
+	clear.stencil_write_mask = 0x0f;
+	const surface_key target{rsx::constants::local_mem_base, 16, 4, 1, {}, rsx::surface_depth_format2::z24s8_uint};
+	assert(!plan_clear(target, clear, true, depth));
+	clear.stencil_write_mask = 0xff;
+	assert(plan_clear(target, clear, true, depth)->contents.uniform == 3);
+	raw[NV4097_SET_TWO_SIDED_STENCIL_TEST_ENABLE] = 0;
+	raw[NV4097_SET_STENCIL_MASK] = raw[NV4097_SET_DEPTH_MASK] = 1;
+	assert(configure_state(regs, key));
+	depth.uniform = 3;
+	mark_written(key, color, &depth);
+	assert(!depth.uniform && depth.defined == 3);
+	raw[NV4097_SET_ALPHA_TEST_ENABLE] = raw[NV4097_SET_STENCIL_TEST_ENABLE] = 0;
+	assert(configure_state(regs, key) && !tests.stencil_test && !tests.alpha.enabled && tests.front == stencil_face{});
+	key.depth = pixel_format::bgra8;
+	assert(!configure_state(regs, key));
+}
+
 void test_state()
 {
 	assert(decode_blend(0, ~0u, ~0u, ~0u) == blend_key{});
@@ -612,6 +754,7 @@ void test_state()
 	assert(!can_load(key, color, nullptr));
 	color.uniform = color.defined = RSX_GCM_CLEAR_COLOR_RGBA_MASK;
 	key.depth = pixel_format::depth32_stencil8;
+	key.depth_stencil.depth_test = true;
 	assert(!can_load(key, color, nullptr) && !can_load(key, color, &depth));
 	depth.uniform = depth.defined = RSX_GCM_CLEAR_DEPTH_STENCIL_MASK;
 	assert(can_load(key, color, &depth));
@@ -633,6 +776,7 @@ int main()
 	test_indices();
 	test_attributes();
 	test_register_gate();
+	test_output_gate();
 	test_state();
 }
 """
@@ -1606,15 +1750,20 @@ void test_color_triangle()
 	const auto& fs = cache.get({{stage::fragment, 0, CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS}, colors}, compile);
 	mtl::framebuffer bound{};
 	bound[0] = {rsx::constants::local_mem_base, 256, 64, 64, rsx::surface_color_format::a8r8g8b8};
-	const auto pair = mtl::prepare_pipeline(vs, fs, bound);
-	assert(pair && pair->vertex_inputs == 9 && vs.layout.varyings == 2 && fs.layout.varyings == 2);
+	auto pair = mtl::prepare_targets(bound);
+	assert(pair && bind_shaders(*pair, vs, fs) && pair->vertex_inputs == 9 && vs.layout.varyings == 2 && fs.layout.varyings == 2);
 	bound[0].aa = rsx::surface_antialiasing::diagonal_centered_2_samples;
-	assert(mtl::prepare_pipeline(vs, fs, bound)->samples == 2);
+	assert(mtl::prepare_targets(bound)->samples == 2);
 	bound.back().address = rsx::constants::local_mem_base + 0x10000;
 	bound.back().depth = rsx::surface_depth_format2::z16_uint;
-	assert(!mtl::prepare_pipeline(vs, fs, bound));
+	assert(!mtl::prepare_targets(bound));
 	bound.back().aa = bound[0].aa;
-	assert(mtl::prepare_pipeline(vs, fs, bound)->samples == 2);
+	assert(mtl::prepare_targets(bound)->samples == 2);
+	pair->depth_stencil.alpha.enabled = true;
+	assert(!bind_shaders(*pair, vs, fs));
+	auto tested = fp;
+	tested.alpha = pair->depth_stencil.alpha;
+	assert(bind_shaders(*pair, vs, cache.get({tested, colors}, compile)));
 	assert(!fs.layout.texture_samplers && vs.layout.constant_offsets.empty() && fs.layout.constant_offsets.empty());
 }
 
@@ -1703,11 +1852,12 @@ fragment Colors rsx_fragment(Varyings values [[stage_in]], constant float4* cons
 	append(sample, fragment(RSX_FP_OPCODE_KIL));
 	assert(program(fp, sample) == fragment_key && &cache.get({fp, sample}, compile) == &fs && calls == 2);
 	mtl::framebuffer bound{};
-	assert(!mtl::prepare_pipeline(vs, fs, bound));
+	assert(!mtl::prepare_targets(bound));
 	bound[0] = {rsx::constants::local_mem_base, 16, 4, 1, rsx::surface_color_format::a8r8g8b8};
-	assert(!mtl::prepare_pipeline(vs, fs, bound));
-	assert(!mtl::prepare_pipeline(vs, fs, bound, 1 << 4));
-	assert(mtl::prepare_pipeline(vs, fs, bound, 1 << 5));
+	auto pair = mtl::prepare_targets(bound);
+	assert(pair && !bind_shaders(*pair, vs, fs));
+	assert(!bind_shaders(*pair, vs, fs, 1 << 4));
+	assert(bind_shaders(*pair, vs, fs, 1 << 5));
 	auto both = fragment(RSX_FP_OPCODE_TEX);
 	both[0] ^= guest((5 << 17) | 3);
 	auto project = fragment(RSX_FP_OPCODE_TXP);
@@ -1724,8 +1874,8 @@ fragment Colors rsx_fragment(Varyings values [[stage_in]], constant float4* cons
 		assert(source.find("rsx_remap(tex15.sample(samp15, (values.v4).xy / (values.v4).w), remaps[15])") != std::string::npos);
 		return 1;
 	});
-	assert(multi.layout.texture_samplers == 0x8001 && mtl::prepare_pipeline(vs, multi, bound, 0x8001));
-	assert(!mtl::prepare_pipeline(vs, multi, bound, 1) && !mtl::prepare_pipeline(vs, multi, bound, 0x8000));
+	assert(multi.layout.texture_samplers == 0x8001 && bind_shaders(*pair, vs, multi, 0x8001));
+	assert(!bind_shaders(*pair, vs, multi, 1) && !bind_shaders(*pair, vs, multi, 0x8000));
 	config.textures[15] = {};
 	rejected(config, both);
 	config = fp;
@@ -1747,16 +1897,15 @@ fragment Colors rsx_fragment(Varyings values [[stage_in]], constant float4* cons
 		assert(program(config, fragment(opcode, 4, fin, fin | (1u << 9))).translate().error.empty());
 	}
 	const auto& plain = cache.get({fp, fragment(RSX_FP_OPCODE_MOV)}, [](stage, const std::string&, std::string&) { return 1; });
-	const auto pair = mtl::prepare_pipeline(vs, plain, bound);
-	assert(pair && pair->vertex_shader == vs.id && pair->fragment_shader == plain.id && plain.id != fs.id);
+	assert(bind_shaders(*pair, vs, plain) && pair->vertex_shader == vs.id && pair->fragment_shader == plain.id && plain.id != fs.id);
 	assert(pair->vertex_inputs == 0x101 && bindings::vertex_buffer == 1 && bindings::viewport_buffer == 2);
 	assert(pair->colors[0] == mtl::pixel_format::bgra8 && pair->depth == mtl::pixel_format::invalid);
-	assert(!mtl::prepare_pipeline(fs, plain, bound));
+	assert(!bind_shaders(*pair, fs, plain));
 	auto mismatch = plain;
 	mismatch.layout.varyings |= 2;
-	assert(!mtl::prepare_pipeline(vs, mismatch, bound));
+	assert(!bind_shaders(*pair, vs, mismatch));
 	const auto& bad = cache.get({fp, fragment(RSX_FP_OPCODE_KIL)}, compile);
-	assert(!bad.resource && !bad.error.empty() && calls == 2 && !mtl::prepare_pipeline(vs, bad, bound));
+	assert(!bad.resource && !bad.error.empty() && calls == 2 && !bind_shaders(*pair, vs, bad));
 	std::array<u32, 4> packed{};
 	assert(pack_constants(stage::fragment, fs.layout.constant_offsets, std::as_bytes(std::span(sample)), packed));
 	assert((packed == std::array<u32, 4>{0xffffffff, 0x00003f80, 0, guest(1234)}));
@@ -1898,6 +2047,137 @@ void test_typed_sampling()
 	rejected(config, mixed);
 }
 
+words vertex_temp(u32 opcode, u32 reg, u32 source = vin)
+{
+	auto code = vertex(opcode, 31, 3, source);
+	D0 control{code[0]};
+	control.vec_result = 0;
+	control.dst_tmp = reg;
+	code[0] = control.HEX;
+	code[3] &= ~1u;
+	return code;
+}
+
+void test_vp_indexing()
+{
+	for (u32 reg : {0, 1})
+	{
+		for (u32 lane = 0; lane < 4; ++lane)
+		{
+			auto address = vertex_temp(RSX_VEC_OPCODE_ARL, reg, 0x10002);
+			address[0] |= 1 << 21;
+			address[3] = (address[3] & ~0x1e000u) | (1u << (16 - lane));
+			auto load = vertex(RSX_VEC_OPCODE_MOV, 0, 0, vc);
+			load[0] |= (reg << 24) | lane;
+			load[1] |= 1023 << 12;
+			load[3] |= 2;
+			rejected(vp, load);
+			auto code = address;
+			append(code, load);
+			const auto result = program(vp, code).translate();
+			const auto name = "a" + std::to_string(reg) + "." + "xyzw"[lane];
+			assert(result.error.empty() && result.layout.vertex_inputs == 8);
+			assert(result.source.find(name + " = (trunc((-fabs(attrs.a3.xxxx))))") != std::string::npos);
+			assert(result.source.find("result.position = rsx_indexed(constants, " + name + ", 1023u);") != std::string::npos);
+			assert(result.source.find("(uint(int(address)) + base) & 511u;") != std::string::npos);
+			assert(result.source.find("return index < 468u ? constants[index] : float4(0.0f);") != std::string::npos);
+			assert(result.source.find("address < 2147483648.0f") < result.source.find("int(address)"));
+			code[4] ^= 1;
+			rejected(vp, code);
+			code[4] ^= 1 | (1 << 24);
+			rejected(vp, code);
+			auto overwrite = vertex_temp(RSX_VEC_OPCODE_ARL, reg);
+			append(overwrite, address);
+			load[0] ^= 1;
+			append(overwrite, load);
+			rejected(vp, overwrite);
+		}
+	}
+	auto mixed = vertex_temp(RSX_VEC_OPCODE_MOV, 0, vc);
+	mixed[1] |= 467 << 12;
+	append(mixed, vertex_temp(RSX_VEC_OPCODE_ARL, 1));
+	auto add = vertex(RSX_VEC_OPCODE_ADD, 0, 0, vin - 1, vin, vc);
+	add[0] |= 1 << 24;
+	add[1] |= 468 << 12;
+	add[3] |= 2;
+	append(mixed, add);
+	const auto result = program(vp, mixed).translate();
+	assert(result.source.find("r0 = constants[467];") != std::string::npos);
+	assert(result.source.find("(r0 + rsx_indexed(constants, a1.x, 468u))") != std::string::npos);
+	const auto& offsets = result.layout.constant_offsets;
+	assert(offsets.size() == 468);
+	for (u32 index = 0; index < offsets.size(); ++index) assert(offsets[index] == index * 16);
+	words store(512 * 4, 0xbaadf00d), packed(468 * 4);
+	for (u32 index = 0; index < packed.size(); ++index) store[index] = index;
+	assert(pack_constants(stage::vertex, offsets, std::as_bytes(std::span(store)), packed));
+	assert(std::equal(packed.begin(), packed.end(), store.begin()));
+	assert(!pack_constants(stage::vertex, offsets, std::as_bytes(std::span(store).first(packed.size() - 1)), packed));
+	for (u32 reg : {2, 32, 63})
+	{
+		auto bad = vertex_temp(RSX_VEC_OPCODE_ARL, reg);
+		append(bad, vertex(RSX_VEC_OPCODE_MOV));
+		rejected(vp, bad);
+	}
+	for (u32 flag : {1u << 26, 1u << 27, 1u << 29})
+	{
+		auto bad = mixed;
+		bad[4] |= flag;
+		rejected(vp, bad);
+	}
+	auto scalar = vertex(RSX_VEC_OPCODE_NOP, 0, 0, vin, vin, vc);
+	scalar[0] &= ~(1u << 30);
+	scalar[1] |= (RSX_SCA_OPCODE_MOV << 27) | (511 << 12);
+	scalar[3] |= (15 << 17) | 2;
+	auto code = vertex_temp(RSX_VEC_OPCODE_ARL, 0);
+	append(code, scalar);
+	assert(program(vp, code).translate().source.find("float4((rsx_indexed(constants, a0.x, 511u)).x)") != std::string::npos);
+}
+
+void test_vp_predicate()
+{
+	constexpr const char* operators[] = {"", " < ", " == ", " <= ", " > ", " != ", " >= "};
+	for (u32 reg : {0, 1})
+	{
+		auto start = vertex_temp(RSX_VEC_OPCODE_MOV, 63);
+		start[0] |= (1u << (reg ? 29 : 14)) | (reg << 25);
+		start[3] &= ~(7u << 13);
+		append(start, vertex_temp(RSX_VEC_OPCODE_STR, 2));
+		for (u32 cond = 1; cond <= 6; ++cond)
+		{
+			auto update = vertex_temp(RSX_VEC_OPCODE_MOV, 2);
+			update[0] = (update[0] & ~(7u << 10)) | (cond << 10) | (1 << 13) | (reg << 25);
+			update[3] &= ~(1u << 13);
+			auto code = start;
+			append(code, update);
+			append(code, vertex(RSX_VEC_OPCODE_MOV, 0, 0, 0x1b09));
+			const auto result = program(vp, code).translate();
+			const auto name = "cc" + std::to_string(reg);
+			assert(result.source.find(name + ".x = (attrs.a3).x;") != std::string::npos);
+			assert(result.source.find("r2.xyz = (select(r2, attrs.a3, " + name + ".xxxx" + operators[cond] + "float4(0.0f))).xyz;") != std::string::npos);
+			for (u32 toggle : {1u << 8, 1u << 25, 1u << 13, 1u << 14, cond << 10})
+			{
+				auto bad = code;
+				bad[8] ^= toggle;
+				rejected(vp, bad);
+			}
+			code[7] &= ~(1u << 16);
+			rejected(vp, code);
+		}
+		auto position = vertex(RSX_VEC_OPCODE_MOV);
+		position[0] = (position[0] & ~(7u << 10)) | (4 << 10) | (1 << 13) | (reg << 25);
+		auto code = start;
+		append(code, position);
+		rejected(vp, code);
+		auto initial = vertex(RSX_VEC_OPCODE_STR);
+		initial[3] &= ~1u;
+		append(start, initial);
+		append(start, position);
+		assert(program(vp, start).translate().source.find("result.position = select(result.position, attrs.a0, cc") != std::string::npos);
+		start[12] &= ~(63u << 15);
+		rejected(vp, start);
+	}
+}
+
 void test_instructions()
 {
 	for (u32 opcode = 1; opcode < 32; ++opcode)
@@ -2012,6 +2292,166 @@ void test_precision_and_lanes()
 	assert(program(fp, math).translate().source.find("dot((values.v4).xy, (values.v4).xy) + (constants[0]).x") != std::string::npos);
 }
 
+void test_alpha()
+{
+	const auto color = fragment(RSX_FP_OPCODE_MOV);
+	const program plain(fp, color);
+	const auto compile = [](stage, const std::string&, std::string&) { return 1; };
+	function_cache<int> cache;
+	const auto& disabled = cache.get(plain, compile);
+	auto config = fp;
+	constexpr const char* comparisons[] = {"", " < ", " == ", " <= ", " > ", " != ", " >= ", ""};
+	for (u32 index = 0; index < 8; ++index)
+	{
+		config.alpha = {true, static_cast<rsx::comparison_function>(CELL_GCM_NEVER + index), 123, false};
+		const program key(config, color);
+		const auto result = key.translate();
+		assert(result.error.empty() && key != plain && key.hash() != plain.hash());
+		const auto& entry = cache.get(key, compile);
+		assert(entry.id == disabled.id + index + 1 && &entry == &cache.get(key, compile));
+		const auto& source = result.source;
+		assert(source.find("return Colors{r0};") != std::string::npos);
+		if (!index) assert(source.find("    discard_fragment();\n    return Colors") != std::string::npos);
+		else if (index == 7) assert(source.find("discard_fragment") == std::string::npos);
+		else
+		{
+			assert(source.find("max(floor(fma(as_type<float>(as_type<uint>(r0.a) & 0xfffff000u), 255.0f, 0.5f)), 0.0f)") != std::string::npos);
+			assert(source.find(std::string("if (!(alpha_units") + comparisons[index] + "123.0f)) discard_fragment();") != std::string::npos);
+		}
+	}
+	config.alpha = {true, rsx::comparison_function::greater_or_equal, 0, false};
+	const program first(config, color);
+	config.alpha.reference = 255;
+	const program last(config, color);
+	config.alpha.round_output = true;
+	const program rounded(config, color);
+	assert(first.hash() != last.hash() && last.hash() != rounded.hash());
+	assert(cache.get(first, compile).id != cache.get(last, compile).id && cache.get(last, compile).id != cache.get(rounded, compile).id);
+	assert(first.translate().source.find("alpha_units >= 0.0f") != std::string::npos);
+	assert(rounded.translate().source.find("r0 = units / 255.0f;\n    if (!(units.a >= 255.0f)) discard_fragment();") != std::string::npos);
+	auto half = color;
+	half[0] |= guest(1 << 7);
+	config.fragment_control = 0;
+	assert(program(config, half).translate().source.find("h0 = float4(half4(units) / half(255.0f));\n    if (!(h0.a >= 255.0f / 255.0f))") != std::string::npos);
+	config.alpha.round_output = false;
+	assert(program(config, half).translate().source.find("as_type<uint>(h0.a)") != std::string::npos);
+	config.alpha.func = static_cast<rsx::comparison_function>(0x208);
+	rejected(config, half);
+	config = vp;
+	config.alpha.enabled = true;
+	rejected(config, vertex(RSX_VEC_OPCODE_MOV));
+}
+
+words flow(u32 opcode, u32 condition, u32 alternative = 0, u32 end = 0)
+{
+	return {guest((1 << 30) | ((opcode & 63) << 24)), guest(condition), guest(((opcode >> 6) << 31) | alternative), guest(end)};
+}
+
+void test_loops()
+{
+	constexpr u32 always = 7 << 18, lt = 1 << 18, gt = 4 << 18;
+	auto init = fragment(RSX_FP_OPCODE_MOV);
+	init[0] ^= guest(1 | (1 << 8));
+	auto step = fragment(RSX_FP_OPCODE_ADD, 4, fin - 1, fc);
+	step[0] ^= guest(1 | (1 << 8));
+	append(step, {0, 0, 0, 0});
+	const auto end = fragment(RSX_FP_OPCODE_NOP);
+	for (u32 opcode : {RSX_FP_OPCODE_LOOP, RSX_FP_OPCODE_REP})
+	{
+		auto code = init;
+		append(code, flow(opcode, lt, (3 << 2) | (6 << 10) | (255 << 19), 20));
+		append(code, step);
+		append(code, flow(RSX_FP_OPCODE_BRK, gt));
+		append(code, end);
+		const auto result = program(fp, code).translate();
+		assert(result.error.empty() && result.layout.constant_offsets == words{48});
+		assert(result.source.find("if (any(cc0.xxxx < float4(0.0f))) for (uint iteration = 0u; iteration < 3u; ++iteration) {") != std::string::npos);
+		assert(result.source.find("r0 = (r0 + constants[0]);\n    cc0 = r0;\n    if (any(cc0.xxxx > float4(0.0f))) break;\n    }\n    return Colors{r0};") != std::string::npos);
+		for (u32 target : {0u, 4u, 8u, 12u, 15u, 16u, 24u, 1024u, ~0u})
+		{
+			auto bad = code;
+			bad[7] = guest(target);
+			rejected(fp, bad);
+		}
+		for (const auto& [word, flag] : std::array<std::pair<u32, u32>, 9>{{{4, 1 << 30}, {4, 1 << 8}, {5, 1u << 31},
+			{6, 1 << 18}, {11, 1 << 30}, {16, 1u << 31}, {17, 1u << 31}, {18, 1}, {19, 4}}})
+		{
+			auto bad = code;
+			bad[word] ^= guest(flag);
+			rejected(fp, bad);
+		}
+		for (u32 count : {0, 1, 64, 65, 255})
+		{
+			code[6] = guest((1u << 31) | (count << 2));
+			assert(program(fp, code).translate().error.empty() == (count <= 64));
+		}
+		for (u32 op : {RSX_FP_OPCODE_TEX, RSX_FP_OPCODE_TXP, RSX_FP_OPCODE_TXB, RSX_FP_OPCODE_DDX, RSX_FP_OPCODE_DDY, RSX_FP_OPCODE_TXD, RSX_FP_OPCODE_TXL})
+		{
+			auto sample = init;
+			append(sample, flow(opcode, always, 8, 12));
+			auto body = fragment(op);
+			body[0] ^= guest(1);
+			append(sample, body);
+			append(sample, end);
+			if (op == RSX_FP_OPCODE_TXD || op == RSX_FP_OPCODE_TXL)
+				assert(program(fp, sample).translate().layout.texture_samplers == (1 << 5));
+			else rejected(fp, sample);
+		}
+	}
+	auto write = fragment(RSX_FP_OPCODE_STR);
+	write[0] ^= guest(1);
+	auto guaranteed = flow(RSX_FP_OPCODE_REP, always, 8, 8);
+	append(guaranteed, write);
+	append(guaranteed, end);
+	assert(program(fp, guaranteed).translate().error.empty());
+	guaranteed[1] = guest(0);
+	rejected(fp, guaranteed);
+	guaranteed[1] = guest(always);
+	guaranteed[2] = guest(1u << 31);
+	rejected(fp, guaranteed);
+	auto early = flow(RSX_FP_OPCODE_LOOP, always, 8, 12);
+	append(early, flow(RSX_FP_OPCODE_BRK, always));
+	append(early, write);
+	append(early, end);
+	rejected(fp, early);
+	early[5] = 0;
+	assert(program(fp, early).translate().error.empty());
+	auto outside = flow(RSX_FP_OPCODE_BRK, always);
+	append(outside, fragment(RSX_FP_OPCODE_MOV));
+	rejected(fp, outside);
+	auto nested = init;
+	append(nested, flow(RSX_FP_OPCODE_LOOP, always, 4, 20));
+	append(nested, flow(RSX_FP_OPCODE_IFE, lt, 16, 16));
+	append(nested, flow(RSX_FP_OPCODE_BRK, always));
+	append(nested, flow(RSX_FP_OPCODE_KIL, gt));
+	append(nested, fragment(RSX_FP_OPCODE_DDX));
+	const auto combined = program(fp, nested).translate().source;
+	assert(combined.find("if (true) break;") < combined.find("killed = killed ||"));
+	assert(combined.find("killed = killed ||") < combined.find("dfdx(values.v4)"));
+	assert(combined.find("dfdx(values.v4)") < combined.find("if (killed) discard_fragment();"));
+	nested[7] = guest(12);
+	rejected(fp, nested);
+	nested[7] = guest(20);
+	nested[8] = flow(RSX_FP_OPCODE_REP, always)[0];
+	rejected(fp, nested);
+	auto budget = flow(RSX_FP_OPCODE_LOOP, always, 32 << 2, 8);
+	append(budget, write);
+	append(budget, flow(RSX_FP_OPCODE_REP, always, 32 << 2, 16));
+	append(budget, write);
+	append(budget, end);
+	assert(program(fp, budget).translate().error.empty());
+	budget[10] |= guest(4);
+	rejected(fp, budget);
+	auto alias = init;
+	append(alias, flow(RSX_FP_OPCODE_LOOP, always, 8, 12));
+	write[0] |= guest(1 << 7);
+	append(alias, write);
+	append(alias, fragment(RSX_FP_OPCODE_MOV));
+	rejected(fp, alias);
+	alias[6] = guest((1u << 31) | 4);
+	assert(program(fp, alias).translate().error.empty());
+}
+
 void test_flow()
 {
 	auto config = fp;
@@ -2020,10 +2460,6 @@ void test_flow()
 	compare[0] ^= guest(1 | (1 << 8) | (14 << 9) | (1 << 30));
 	compare[1] |= guest(1u << 30);
 	const u32 lt = (1u << 31) | (1 << 18);
-	const auto flow = [](u32 opcode, u32 condition, u32 alternative = 0, u32 end = 0) -> words
-	{
-		return {guest((1 << 30) | ((opcode & 63) << 24)), guest(condition), guest(((opcode >> 6) << 31) | alternative), guest(end)};
-	};
 	auto kill = compare;
 	append(kill, flow(RSX_FP_OPCODE_KIL, lt));
 	append(kill, fragment(RSX_FP_OPCODE_DDY));
@@ -2032,6 +2468,11 @@ void test_flow()
 	assert(killed.source.find("killed = killed || any(cc1.xxxx < float4(0.0f));") != std::string::npos);
 	assert(killed.source.find("discard_fragment();") > killed.source.find("dfdy(values.v4)"));
 	assert(killed.source.find("discard_fragment();") != std::string::npos);
+	config.alpha = {true, rsx::comparison_function::not_equal, 127, false};
+	const auto combined = program(config, kill).translate().source;
+	assert(combined.find("dfdy(values.v4)") < combined.find("if (killed) discard_fragment();"));
+	assert(combined.find("if (killed) discard_fragment();") < combined.find("if (!(alpha_units != 127.0f)) discard_fragment();"));
+	assert(combined.find("if (!(alpha_units != 127.0f)) discard_fragment();") < combined.find("return Colors{r0};"));
 	kill[5] ^= guest(1 << 21);
 	rejected(config, kill);
 	kill[5] = guest(1 << 18);
@@ -2155,9 +2596,13 @@ int main()
 	test_pair();
 	test_gradients();
 	test_typed_sampling();
+	test_vp_indexing();
+	test_vp_predicate();
 	test_instructions();
 	test_precision_and_lanes();
+	test_alpha();
 	test_flow();
+	test_loops();
 	test_rejection();
 	test_eviction();
 }
@@ -2173,7 +2618,7 @@ class MetalLogic(unittest.TestCase):
             binary = Path(tmp) / "metal_logic"
             args = [compiler, f"-std={standard}", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(EMU / "RSX/MTL"),
                     "-isystem", str(EMU.parent), "-isystem", str(EMU.parents[1]), *sources, "-x", "c++", "-", "-o", str(binary)]
-            built = subprocess.run(args, input=source, capture_output=True, text=True, timeout=60)
+            built = subprocess.run(args, input=source, capture_output=True, text=True, timeout=240)
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
             self.assertEqual(ran.returncode, 0, ran.stderr)
@@ -2189,6 +2634,54 @@ class MetalLogic(unittest.TestCase):
 
     def test_geometry_upload_and_draw_state(self):
         self.run_driver(DRAW_DRIVER, standard="gnu++20")
+
+    def test_metal_depth_stencil_mapping(self):
+        renderer = (EMU / "RSX/MTL/MTLGSRender.mm").read_text()
+        source = '#include "MTLSurface.h"\n#include <cassert>\n'
+        checks = []
+        for function, guest, metal, names, values in (
+            ("metal_compare", "comparison_function", "MTLCompareFunction",
+             ("never", "less", "equal", "less_or_equal", "greater", "not_equal", "greater_or_equal", "always"),
+             ("Never", "Less", "Equal", "LessEqual", "Greater", "NotEqual", "GreaterEqual", "Always")),
+            ("metal_stencil_op", "stencil_op", "MTLStencilOperation",
+             ("keep", "zero", "replace", "incr", "decr", "invert", "incr_wrap", "decr_wrap"),
+             ("Keep", "Zero", "Replace", "IncrementClamp", "DecrementClamp", "Invert", "IncrementWrap", "DecrementWrap")),
+        ):
+            source += f'enum {metal} {{' + ', '.join(metal + value for value in values) + '};\n'
+            start = renderer.index(f"std::optional<{metal}> {function}(")
+            body, opening = brace_block(renderer, start)
+            source += renderer[start:opening] + body + '\n'
+            for name, value in zip(names, values):
+                checks.append(f"assert({function}(rsx::{guest}::{name}) == {metal}{value});")
+            checks.append(f"assert(!{function}(static_cast<rsx::{guest}>(0xffff)));")
+        self.run_driver(source + 'int main() {\n' + '\n'.join(checks) + '\n}')
+
+    def test_indexed_constant_bounds(self):
+        shader = (EMU / "RSX/MTL/MTLShader.cpp").read_text()
+        body, _ = brace_block(shader, shader.index("inline float4 rsx_indexed("))
+        self.run_driver(r"""
+#include <cassert>
+#include <limits>
+using uint = unsigned int;
+using float4 = float;
+float4 load(const float4* constants, float address, uint base)
+""" + body + r"""
+int main()
+{
+    float4 store[468];
+    for (uint index = 0; index < 468; ++index) store[index] = index + 1;
+    for (int offset = -513; offset <= 513; ++offset)
+        for (int base = 0; base < 1024; ++base)
+        {
+            const int index = (offset + base + 1024) % 512;
+            assert(load(store, offset, base) == (index < 468 ? index + 1 : 0));
+        }
+    assert(load(store, -1.75f, 1) == 1 && load(store, 1.75f, 0) == 2);
+    assert(load(store, -2147483648.0f, 0) == 1 && load(store, 2147483648.0f, 0) == 0);
+    assert(!load(store, std::numeric_limits<float>::quiet_NaN(), 1));
+    assert(!load(store, std::numeric_limits<float>::infinity(), 1));
+}
+""")
 
     def test_surface_writeback_and_guest_blit(self):
         self.run_driver(TRANSFER_DRIVER)

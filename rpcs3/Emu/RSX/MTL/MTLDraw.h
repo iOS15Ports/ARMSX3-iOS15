@@ -43,17 +43,32 @@ namespace mtl::draw
 		return blend;
 	}
 
-	inline bool configure_state(const rsx::rsx_state& regs, pipeline_key& key)
+	inline bool decode_stencil(const rsx::rsx_state& regs, bool back, stencil_face& face)
+	{
+		const auto& raw = regs.registers;
+		const auto func = rsx::to_comparison_function(raw[back ? NV4097_SET_BACK_STENCIL_FUNC : NV4097_SET_STENCIL_FUNC]);
+		const auto fail = rsx::to_stencil_op(raw[back ? NV4097_SET_BACK_STENCIL_OP_FAIL : NV4097_SET_STENCIL_OP_FAIL]);
+		const auto zfail = rsx::to_stencil_op(raw[back ? NV4097_SET_BACK_STENCIL_OP_ZFAIL : NV4097_SET_STENCIL_OP_ZFAIL]);
+		const auto zpass = rsx::to_stencil_op(raw[back ? NV4097_SET_BACK_STENCIL_OP_ZPASS : NV4097_SET_STENCIL_OP_ZPASS]);
+		if (!func || !fail || !zfail || !zpass) return false;
+		face = {*func, back ? regs.back_stencil_func_ref() : regs.stencil_func_ref(),
+			back ? regs.back_stencil_func_mask() : regs.stencil_func_mask(), back ? regs.back_stencil_mask() : regs.stencil_mask(),
+			*fail, *zfail, *zpass};
+		return true;
+	}
+
+	inline bool configure_state(const rsx::rsx_state& regs, pipeline_key& key, bool round_output = false)
 	{
 		const auto& raw = regs.registers;
 		const auto aa = static_cast<rsx::surface_antialiasing>((raw[NV4097_SET_SURFACE_FORMAT] >> 12) & 15);
 		if (raw[NV4097_SET_SHADE_MODE] != CELL_GCM_SMOOTH || regs.clip_planes_mask() || regs.two_side_light_en() ||
-			regs.point_sprite_enabled() || regs.polygon_stipple_enabled() || raw[NV4097_SET_ALPHA_TEST_ENABLE] ||
+			regs.point_sprite_enabled() || regs.polygon_stipple_enabled() || raw[NV4097_SET_ALPHA_TEST_ENABLE] > 1 ||
+			raw[NV4097_SET_STENCIL_TEST_ENABLE] > 1 || raw[NV4097_SET_TWO_SIDED_STENCIL_TEST_ENABLE] > 1 ||
 			!key.samples || key.samples != sample_count(aa) || regs.msaa_enabled() != (key.samples > 1) ||
 			regs.msaa_alpha_to_coverage_enabled() || regs.msaa_alpha_to_one_enabled() || regs.msaa_sample_mask() != 0xffff ||
 			regs.framebuffer_srgb_enabled() || regs.dither_enabled() || regs.logic_op_enabled() || regs.surface_is_swizzle_remapped() ||
 			raw[NV4097_SET_FRONT_POLYGON_MODE] != CELL_GCM_POLYGON_MODE_FILL || raw[NV4097_SET_BACK_POLYGON_MODE] != CELL_GCM_POLYGON_MODE_FILL ||
-			raw[NV4097_SET_POLY_SMOOTH_ENABLE] || regs.poly_offset_fill_enabled() || regs.stencil_test_enabled() || regs.depth_bounds_test_enabled() ||
+			raw[NV4097_SET_POLY_SMOOTH_ENABLE] || regs.poly_offset_fill_enabled() || regs.depth_bounds_test_enabled() ||
 			regs.depth_clamp_enabled() || !regs.depth_clip_enabled() || regs.depth_clip_ignore_w() || regs.clip_min() != 0.f || regs.clip_max() != 1.f ||
 			!rsx::to_comparison_function(raw[NV4097_SET_ALPHA_FUNC]) || !rsx::to_front_face(raw[NV4097_SET_FRONT_FACE]))
 			return false;
@@ -66,14 +81,31 @@ namespace mtl::draw
 				return false;
 			key.cull = regs.cull_face_mode();
 		}
-		key.depth_stencil = {};
-		if (regs.depth_test_enabled())
+		auto& tests = key.depth_stencil;
+		tests = {};
+		if (raw[NV4097_SET_ALPHA_TEST_ENABLE])
 		{
-			if (key.depth == pixel_format::invalid || !rsx::to_comparison_function(raw[NV4097_SET_DEPTH_FUNC]))
-				return false;
-			key.depth_stencil = {regs.depth_func(), regs.depth_write_enabled()};
+			const u32 color = raw[NV4097_SET_SURFACE_FORMAT] & 31;
+			if (color != CELL_GCM_SURFACE_A8R8G8B8 && color != CELL_GCM_SURFACE_A8B8G8R8) return false;
+			tests.alpha = {true, regs.alpha_func(), static_cast<u8>(raw[NV4097_SET_ALPHA_REF]), round_output};
 		}
-		else if (key.depth != pixel_format::invalid)
+		tests.depth_test = regs.depth_test_enabled();
+		tests.stencil_test = regs.stencil_test_enabled();
+		if (tests.depth_test)
+		{
+			if ((key.depth != pixel_format::depth32 && key.depth != pixel_format::depth32_stencil8) || !rsx::to_comparison_function(raw[NV4097_SET_DEPTH_FUNC]))
+				return false;
+			tests.compare = regs.depth_func();
+			tests.write = regs.depth_write_enabled();
+		}
+		if (tests.stencil_test)
+		{
+			if (key.depth != pixel_format::depth32_stencil8 || !decode_stencil(regs, false, tests.front)) return false;
+			tests.two_sided = regs.two_sided_stencil_test_enabled();
+			tests.back = tests.front;
+			if (tests.two_sided && !decode_stencil(regs, true, tests.back)) return false;
+		}
+		else if (!tests.depth_test && key.depth != pixel_format::invalid)
 			return false;
 
 		const auto blend = decode_blend(regs.blend_enabled_mask(), raw[NV4097_SET_BLEND_EQUATION],
@@ -91,15 +123,21 @@ namespace mtl::draw
 
 	constexpr bool can_load(const pipeline_key& key, const surface_contents& color, const surface_contents* depth)
 	{
+		const auto& tests = key.depth_stencil;
+		const u32 required = (tests.depth_test ? RSX_GCM_CLEAR_DEPTH_BIT : 0) | (tests.stencil_test ? RSX_GCM_CLEAR_STENCIL_BIT : 0);
 		return !((RSX_GCM_CLEAR_COLOR_RGB_MASK | key.color_mask) & ~color.defined) &&
-			(key.depth == pixel_format::invalid || (depth && (depth->defined & RSX_GCM_CLEAR_DEPTH_BIT)));
+			(!tests.stencil_test || key.depth == pixel_format::depth32_stencil8) &&
+			(key.depth == pixel_format::invalid ? !required : required && depth && !(required & ~depth->defined));
 	}
 
 	constexpr void mark_written(const pipeline_key& key, surface_contents& color, surface_contents* depth)
 	{
+		if (key.depth_stencil.alpha.enabled && key.depth_stencil.alpha.func == rsx::comparison_function::never) return;
 		color.uniform &= ~key.color_mask;
 		if (depth && key.depth_stencil.write)
 			depth->uniform &= ~RSX_GCM_CLEAR_DEPTH_BIT;
+		if (depth && key.depth_stencil.stencil_test && (key.depth_stencil.front.writes() || key.depth_stencil.back.writes()))
+			depth->uniform &= ~RSX_GCM_CLEAR_STENCIL_BIT;
 	}
 
 	struct range
