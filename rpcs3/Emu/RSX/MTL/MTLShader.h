@@ -37,6 +37,7 @@ namespace mtl::shader
 		u16 varyings = 0;
 		u16 texture_samplers = 0;
 		u8 fragment_outputs = 0;
+		bool indexed_constants = false;
 	};
 
 	bool pack_constants(stage type, std::span<const u32> offsets, std::span<const std::byte> source, std::span<u32> output);

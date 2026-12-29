@@ -552,7 +552,8 @@ struct MTLGSRender::metal_state
 	{
 		const auto& offsets = layout.constant_offsets;
 		if (offsets.empty()) return true;
-		buffer = [device newBufferWithLength:offsets.size() * 16 options:MTLResourceStorageModeShared];
+		// Indexed VP constants wrap at 512; entries past the 468 uploaded stay zero.
+		buffer = [device newBufferWithLength:(layout.indexed_constants ? 512 : offsets.size()) * 16 options:MTLResourceStorageModeShared];
 		return buffer.contents && mtl::shader::pack_constants(type, offsets, source, {static_cast<u32*>(buffer.contents), offsets.size() * 4});
 	}
 

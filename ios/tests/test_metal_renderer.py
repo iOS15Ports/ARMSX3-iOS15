@@ -1648,6 +1648,7 @@ vertex Varyings rsx_vertex(Attributes attrs [[stage_in]], constant float4x4& vie
 {
     Varyings result;
     result.v4 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float4 cc0 = float4(0.0f); float4 cc1 = float4(0.0f); int4 a0 = int4(0); int4 a1 = int4(0);
     result.position = attrs.a0;
     result.v4 = attrs.a8;
     result.position = result.position * viewport;
@@ -1958,6 +1959,29 @@ void test_instructions()
 	append(nop, {0, 0, 0, 0});
 	const auto dot = program(fp, nop).translate();
 	assert(dot.layout.constant_offsets == words{48} && dot.source.find("dot((constants[0]).xyz, (constants[0]).xyz)") != std::string::npos);
+	// Conditional VP: cond-update writes cc0, a predicated MOV selects per lane.
+	auto cond = vertex(RSX_VEC_OPCODE_MOV);
+	cond[0] = (cond[0] & ~(63u << 15)) | (1u << 14);
+	cond[3] &= ~1u;
+	auto predicated = vertex(RSX_VEC_OPCODE_MOV);
+	predicated[0] = (predicated[0] & ~(7u << 10)) | (4u << 10) | (1u << 13);
+	append(cond, predicated);
+	const auto conditional = program(vp, cond).translate();
+	assert(conditional.error.empty());
+	assert(conditional.source.find("cc0 = attrs.a0;") != std::string::npos);
+	assert(conditional.source.find("result.position = select(result.position, attrs.a0, cc0.xxxx > float4(0.0f));") != std::string::npos);
+	// ARL plus indexed constant read wraps at 512 over the full constant file.
+	auto arl = vertex(RSX_VEC_OPCODE_ARL);
+	arl[0] &= ~((63u << 15) | (1u << 30));
+	arl[3] &= ~1u;
+	auto indexed = vertex(RSX_VEC_OPCODE_MOV, 0, 0, vc);
+	indexed[1] |= 6u << 12;
+	indexed[3] |= 1u << 1;
+	append(arl, indexed);
+	const auto indirect = program(vp, arl).translate();
+	assert(indirect.error.empty() && indirect.layout.indexed_constants && indirect.layout.constant_offsets.size() == 468);
+	assert(indirect.source.find("a0 = int4(floor(attrs.a0));") != std::string::npos);
+	assert(indirect.source.find("constants[(uint(a0.x + 6) & 511u)]") != std::string::npos);
 }
 
 void test_precision_and_lanes()
@@ -2105,7 +2129,7 @@ void test_rejection()
 	rejected(fp, fragment(RSX_FP_OPCODE_MOV, 15));
 	auto position = vertex(RSX_VEC_OPCODE_MOV);
 	position[3] |= 2;
-	rejected(vp, position);
+	assert(program(vp, position).translate().layout.indexed_constants);
 	position[3] &= ~3u;
 	rejected(vp, position);
 	auto color = fragment(RSX_FP_OPCODE_MOV);

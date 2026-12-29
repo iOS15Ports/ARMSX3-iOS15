@@ -263,6 +263,7 @@ namespace mtl::shader
 			masks written{}, declared{};
 			std::vector<branch> branches;
 			bool kill = false;
+			bool indexed_constants = false;
 			u32 position = 0;
 
 			static std::string temp_name(u32 reg)
@@ -286,6 +287,7 @@ namespace mtl::shader
 
 			std::string constant(u32 offset)
 			{
+				if (indexed_constants) return "constants[" + to_string(offset / 16) + "]";
 				auto& offsets = layout.constant_offsets;
 				const auto iter = std::find(offsets.begin(), offsets.end(), offset);
 				const auto slot = iter - offsets.begin();
@@ -322,26 +324,48 @@ namespace mtl::shader
 
 			std::string vertex(const std::array<u32, 4>& words, const state& config)
 			{
+				const D1 inst{words[1]};
+				const bool scalar = inst.sca_opcode != RSX_SCA_OPCODE_NOP;
+				const bool vector = inst.vec_opcode != RSX_VEC_OPCODE_NOP;
+				if (vector)
+				{
+					if (auto error = vertex_part(words, config, false); !error.empty()) return error;
+				}
+				if (scalar) return vertex_part(words, config, true);
+				return {};
+			}
+
+			std::string vertex_part(const std::array<u32, 4>& words, const state& config, bool scalar)
+			{
 				const D0 control{words[0]};
 				const D1 inst{words[1]};
 				const D2 data{words[2]};
 				const D3 dst{words[3]};
-				const bool scalar = inst.sca_opcode != RSX_SCA_OPCODE_NOP;
-				if (scalar && inst.vec_opcode != RSX_VEC_OPCODE_NOP) return "dual-issue VP";
-				if (!scalar && inst.vec_opcode == RSX_VEC_OPCODE_NOP) return {};
 				const auto op = std::find_if(std::begin(operations), std::end(operations), [&](auto item) { return item.vertex == inst.vec_opcode; });
 				const bool homogeneous = inst.vec_opcode == RSX_VEC_OPCODE_DPH;
 				const bool sign = inst.vec_opcode == RSX_VEC_OPCODE_SSG;
-				if (!scalar && !homogeneous && !sign && op == std::end(operations)) return "vector opcode " + to_string(inst.vec_opcode);
-				if (control.cond != 7 || control.cond_update_enable_0 || control.cond_update_enable_1 || control.index_input || dst.index_const)
-					return "conditional or indexed VP";
+				const bool address = !scalar && inst.vec_opcode == RSX_VEC_OPCODE_ARL;
+				if (!scalar && !homogeneous && !sign && !address && op == std::end(operations)) return "vector opcode " + to_string(inst.vec_opcode);
+				if (control.index_input) return "indexed VP input";
+				// Condition-code test: cond 7 (or test disabled) always executes, 0 never.
+				std::string predicate;
+				if (control.cond_test_enable && control.cond != 7)
+				{
+					if (!control.cond) return {};
+					constexpr const char* compare[] = {"", " < ", " == ", " <= ", " > ", " != ", " >= "};
+					const shuffle swizzle{control.mask_x, control.mask_y, control.mask_z, control.mask_w};
+					predicate = modify(temp_name(cc_base + control.cond_reg_sel_1), swizzle, false, false) +
+						compare[control.cond] + "float4(0.0f)";
+				}
 
 				const u32 mask = scalar ? dst.sca_writemask_x | (dst.sca_writemask_y << 1) | (dst.sca_writemask_z << 2) | (dst.sca_writemask_w << 3)
 					: dst.vec_writemask_x | (dst.vec_writemask_y << 1) | (dst.vec_writemask_z << 2) | (dst.vec_writemask_w << 3);
-				const bool output = control.vec_result != scalar && dst.dst != 31;
+				const bool output = !address && control.vec_result != scalar && dst.dst != 31;
 				const u32 reg = scalar ? dst.sca_dst_tmp : control.dst_tmp;
 				const bool temp = reg != 63;
-				if (!mask || (!output && !temp) || (temp && (reg >= 32 || (scalar && output)))) return "invalid VP destination";
+				const bool cond_update = control.cond_update_enable_0 || control.cond_update_enable_1;
+				if (!mask || (!output && !temp && !cond_update) || (temp && !address && (reg >= 32 || (scalar && output))) ||
+					(address && reg >= 2)) return "invalid VP destination";
 				u32 varying = 0;
 				if (output && dst.dst)
 				{
@@ -368,7 +392,7 @@ namespace mtl::shader
 				if ((!scalar && (!sources[0].reg_type || !sources[1].reg_type)) || !sources[2].reg_type) return "invalid VP source";
 				const u32 absolute[] = {control.src0_abs, control.src1_abs, control.src2_abs};
 				operands args;
-				const u32 count = scalar || sign ? 1 : homogeneous ? 2 : op->operands;
+				const u32 count = scalar || sign || address ? 1 : homogeneous ? 2 : op->operands;
 				for (u32 arg = 0; arg < count; ++arg)
 				{
 					const u32 index = scalar || (inst.vec_opcode == RSX_VEC_OPCODE_ADD && arg == 1) ? 2 : arg;
@@ -387,14 +411,24 @@ namespace mtl::shader
 						args[arg] = "attrs.a" + to_string(inst.input_src);
 						break;
 					case RSX_VP_REGISTER_TYPE_CONSTANT:
-						if (inst.const_src >= 468) return "VP constant out of range";
-						args[arg] = constant(inst.const_src * 16);
+						if (dst.index_const)
+						{
+							const char lane = "xyzw"[control.addr_swz];
+							args[arg] = "constants[(uint(a" + to_string(control.addr_reg_sel_1) + "." + lane + " + " +
+								to_string(inst.const_src) + ") & 511u)]";
+						}
+						else
+						{
+							if (inst.const_src >= 468) return "VP constant out of range";
+							args[arg] = constant(inst.const_src * 16);
+						}
 						break;
 					}
 					args[arg] = modify(args[arg], swizzle, absolute[index], src.neg);
 				}
 				std::string value;
-				if (scalar)
+				if (address) value = args[0];
+				else if (scalar)
 				{
 					const auto source = "(" + args[0] + ").x";
 					switch (inst.sca_opcode)
@@ -413,9 +447,38 @@ namespace mtl::shader
 				else if (homogeneous) value = "float4(dot(float4((" + args[0] + ").xyz, 1.0f), " + args[1] + "))";
 				else if (sign) value = "sign(" + args[0] + ")";
 				else value = expression(op->fragment, args);
-				if (control.staturate) value = "saturate(" + value + ")";
-				if (temp) write(reg, mask, value);
-				if (output) write(varying, mask, temp ? temp_name(reg) : value, true);
+				if (control.staturate && !address) value = "saturate(" + value + ")";
+				const auto predicated = [&](const std::string& old) {
+					return predicate.empty() ? value : "select(" + old + ", " + value + ", " + predicate + ")";
+				};
+				if (address)
+				{
+					const std::string name = "a" + to_string(reg);
+					std::string suffix = ".";
+					for (u32 lane = 0; lane < 4; ++lane)
+						if (mask & (1u << lane)) suffix += "xyzw"[lane];
+					const std::string converted = "int4(floor(" + value + "))";
+					body += "    " + name + (mask == 15 ? "" : suffix) + " = " +
+						(predicate.empty() ? converted : "select(" + name + ", " + converted + ", " + predicate + ")") +
+						(mask == 15 ? "" : suffix) + ";\n";
+					return {};
+				}
+				if (temp)
+				{
+					if (!predicate.empty() && (mask & ~written[reg])) return "undefined predicated VP destination";
+					write(reg, mask, predicated(temp_name(reg)));
+				}
+				if (output) write(varying, mask, temp ? temp_name(reg) : predicated(varying ? "result.v" + to_string(varying) : "result.position"), true);
+				if (cond_update && !scalar)
+				{
+					if (control.cond_update_enable_0) write(cc_base, mask, predicated(temp_name(cc_base)));
+					if (control.cond_update_enable_1) write(cc_base + 1, mask, predicated(temp_name(cc_base + 1)));
+				}
+				else if (cond_update && inst.vec_opcode == RSX_VEC_OPCODE_NOP)
+				{
+					if (control.cond_update_enable_0) write(cc_base, mask, predicated(temp_name(cc_base)));
+					if (control.cond_update_enable_1) write(cc_base + 1, mask, predicated(temp_name(cc_base + 1)));
+				}
 				return {};
 			}
 
@@ -610,7 +673,8 @@ namespace mtl::shader
 				{
 					if (!parameters.empty()) parameters += ", ";
 					parameters += "constant float4x4& viewport [[buffer(" + to_string(bindings::viewport_buffer) + ")]]";
-					return code + "vertex Varyings rsx_vertex(" + parameters + ")\n{\n    Varyings result;\n" + init + declarations + body +
+					return code + "vertex Varyings rsx_vertex(" + parameters + ")\n{\n    Varyings result;\n" + init +
+					"    float4 cc0 = float4(0.0f); float4 cc1 = float4(0.0f); int4 a0 = int4(0); int4 a1 = int4(0);\n" + declarations + body +
 						"    result.position = result.position * viewport;\n    return result;\n}\n";
 				}
 				return code + "struct Colors { float4 color [[color(0)]]; };\nfragment Colors rsx_fragment(" + parameters + ")\n{\n" + declarations + body +
@@ -632,6 +696,18 @@ namespace mtl::shader
 			return {{}, {}, "unsupported fragment control"};
 
 		emitter output;
+		if (vertex)
+		{
+			output.declared[emitter::cc_base] = output.declared[emitter::cc_base + 1] = 1;
+			output.written[emitter::cc_base] = output.written[emitter::cc_base + 1] = 15;
+			for (const auto& inst : m_code)
+				if (D3{inst.words[3]}.index_const) output.indexed_constants = true;
+			if (output.indexed_constants)
+			{
+				output.layout.indexed_constants = true;
+				for (u32 index = 0; index < 468; ++index) output.layout.constant_offsets.push_back(index * 16);
+			}
+		}
 		for (const auto& inst : m_code)
 		{
 			auto error = vertex ? output.vertex(inst.words, m_state) : output.fragment(inst.words, inst.offset, m_state);
