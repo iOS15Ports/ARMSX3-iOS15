@@ -460,6 +460,7 @@ struct MTLGSRender::metal_state
 	std::chrono::steady_clock::time_point next_warning{};
 	std::chrono::steady_clock::time_point next_surface_warning{};
 	std::chrono::steady_clock::time_point next_draw_warning{};
+	std::string last_present_log;
 
 	bool skip_draw(const char* reason)
 	{
@@ -1004,7 +1005,8 @@ struct MTLGSRender::metal_state
 			return "unsupported video mode or drawable size";
 
 		const size2u output{static_cast<u32>(target.width), static_cast<u32>(target.height)};
-		region = display.aspect_convert_region({image.width, image.height}, output);
+		region = g_cfg.video.stretch_to_display_area ? areau{0, 0, output.width, output.height}
+			: rsx::apply_render_position(display.aspect_convert_region({image.width, image.height}, output), output);
 		if (region.x1 >= region.x2 || region.y1 >= region.y2 || region.x2 > output.width || region.y2 > output.height)
 			return "invalid display region";
 
@@ -1491,8 +1493,27 @@ bool MTLGSRender::present_buffer(u32 index)
 		if (!m_frame->shown())
 			return false;
 
+		// Overlay (loading logo) must letterbox like the game image, never stretch to the
+		// full 4:3 drawable when scanout failed before a region was computed.
+		areau overlay_region = region;
+		if (!overlay_region.width() || !overlay_region.height())
+		{
+			rsx::avconf display;
+			const size2u output{static_cast<u32>(drawable.texture.width), static_cast<u32>(drawable.texture.height)};
+			overlay_region = rsx::apply_render_position(display.aspect_convert_region({1280, 720}, output), output);
+		}
+		{
+			const std::string present_log = fmt::format("Metal: present drawable=%ux%u region=%u,%u-%ux%u failure=%s",
+				drawable.texture.width, drawable.texture.height, overlay_region.x1, overlay_region.y1,
+				overlay_region.width(), overlay_region.height(), failure ? failure : "none");
+			if (present_log != m_metal->last_present_log)
+			{
+				m_metal->last_present_log = present_log;
+				rsx_log.notice("%s", present_log);
+			}
+		}
 		if (m_ctx && m_ctx->rsxthr && m_ctx->rsxthr->overlay_manager())
-			m_metal->overlays.encode(*m_ctx->rsxthr->overlay_manager(), commands, drawable.texture, failure ? areau{} : region);
+			m_metal->overlays.encode(*m_ctx->rsxthr->overlay_manager(), commands, drawable.texture, overlay_region);
 		if (!m_frame->shown()) return false;
 		[commands presentDrawable:drawable];
 		work.commit(commands);
