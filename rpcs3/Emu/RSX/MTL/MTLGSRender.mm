@@ -603,6 +603,80 @@ struct MTLGSRender::metal_state
 		return buffer.contents && mtl::shader::pack_constants(type, offsets, source, {static_cast<u32*>(buffer.contents), offsets.size() * 4});
 	}
 
+	// Games often draw into a surface they never cleared through RSX (blit-filled
+	// or reused display buffer). Surfaces were only created by clear(), so every
+	// such draw was skipped and the frame stayed black. Create and clear-init the
+	// attachment instead; guest contents are not preserved, matching a clear.
+	render_target* ensure_attachment(const rsx::context& ctx, const mtl::surface_key& key)
+	{
+		if (!key.address)
+			return nullptr;
+		auto* target = surfaces.find(key);
+		if (target && target->contents.defined)
+			return target;
+		if (!target)
+		{
+			id<MTLTexture> texture = make_target(device, key.format(), key.width, key.height, key.samples());
+			if (!texture)
+				return nullptr;
+			const usz bytes = std::max<usz>(texture.allocatedSize, key.texture_bytes());
+			target = surfaces.insert(key, render_target{texture}, bytes);
+			if (!target)
+				return nullptr;
+		}
+		mtl::color_tag tag{};
+		if (key.color != rsx::surface_color_format{})
+		{
+			std::optional<mtl::color_tag> sample;
+			if (!access_guest(ctx, key, [&]
+			{
+				sample = mtl::sample_color(key.address, key.expanded(), read_pixel);
+				return sample.has_value();
+			}))
+				return nullptr;
+			tag = *sample;
+		}
+		MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+		if (!pass)
+			return nullptr;
+		if (key.color != rsx::surface_color_format{})
+		{
+			MTLRenderPassColorAttachmentDescriptor* color = pass.colorAttachments[0];
+			color.texture = target->texture;
+			color.loadAction = MTLLoadActionClear;
+			color.storeAction = MTLStoreActionStore;
+			color.clearColor = MTLClearColorMake(0, 0, 0, 1);
+		}
+		else
+		{
+			pass.depthAttachment.texture = target->texture;
+			pass.depthAttachment.loadAction = MTLLoadActionClear;
+			pass.depthAttachment.storeAction = MTLStoreActionStore;
+			pass.depthAttachment.clearDepth = 1.0;
+			if (target->texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8)
+			{
+				pass.stencilAttachment.texture = target->texture;
+				pass.stencilAttachment.loadAction = MTLLoadActionClear;
+				pass.stencilAttachment.storeAction = MTLStoreActionStore;
+				pass.stencilAttachment.clearStencil = 0;
+			}
+		}
+		id<MTLCommandBuffer> commands = [queue commandBuffer];
+		id<MTLRenderCommandEncoder> encoder = commands ? [commands renderCommandEncoderWithDescriptor:pass] : nil;
+		if (!encoder)
+			return nullptr;
+		[encoder endEncoding];
+		[commands commit];
+		target->contents = {};
+		target->contents.defined = RSX_GCM_CLEAR_COLOR_RGBA_MASK | RSX_GCM_CLEAR_DEPTH_STENCIL_MASK;
+		target->contents.uniform = target->contents.defined;
+		target->contents.rgba = {0, 0, 0, 255};
+		target->contents.depth = 1.f;
+		target->tag = tag;
+		rsx_log.notice("Metal: clear-initialized uncleared attachment 0x%x", key.address);
+		return target;
+	}
+
 	bool prepare_draw(const rsx::context& ctx, guest_draw& draw)
 	{
 		using namespace mtl::shader;
@@ -620,7 +694,7 @@ struct MTLGSRender::metal_state
 			return skip_draw("unsupported primitive, range or restart barrier");
 
 		const auto& layout = ctx.fb.layout;
-		if (ctx.fb.current_context != rsx::context_draw || layout.target != rsx::surface_target::surface_a || !bound[0].address ||
+		if (ctx.fb.current_context != rsx::context_draw || layout.target == rsx::surface_target::none || !bound[0].address ||
 			bound != mtl::draw::framebuffer_keys(layout, regs) || !mapped(ctx, bound[0]) || (ctx.graphics_state & (rsx::rtt_config_dirty | rsx::scissor_config_state_dirty)) ||
 			regs.surface_clip_width() != layout.width || regs.surface_clip_height() != layout.height || regs.surface_clip_origin_x() || regs.surface_clip_origin_y() ||
 			regs.window_offset_x() || regs.window_offset_y() || regs.window_clip_type() ||
@@ -634,8 +708,8 @@ struct MTLGSRender::metal_state
 		if (!targets || !mtl::draw::configure_state(regs, *targets, g_cfg.video.shader_precision != gpu_preset_level::low))
 			return skip_draw("unsupported raster, depth/stencil, alpha or blend state");
 		draw.key = *targets;
-		auto* color = surfaces.find(bound[0]);
-		auto* depth = bound.back().address ? surfaces.find(bound.back()) : nullptr;
+		auto* color = ensure_attachment(ctx, bound[0]);
+		auto* depth = bound.back().address ? ensure_attachment(ctx, bound.back()) : nullptr;
 		if (!color || !mtl::draw::can_load(draw.key, color->contents, depth ? &depth->contents : nullptr))
 			return skip_draw("attachments need a matching clear first");
 
