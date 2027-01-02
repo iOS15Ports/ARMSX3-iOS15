@@ -30,14 +30,24 @@ namespace mtl::draw
 	{
 		if (!enabled)
 			return blend_key{};
-		if (enabled != 1 || equation != (CELL_GCM_FUNC_ADD | (u32{CELL_GCM_FUNC_ADD} << 16)))
+		if (enabled != 1)
+			return std::nullopt;
+		const auto valid_equation = [](u32 value)
+		{
+			return value == CELL_GCM_FUNC_ADD || value == CELL_GCM_FUNC_SUBTRACT || value == CELL_GCM_FUNC_REVERSE_SUBTRACT ||
+				value == CELL_GCM_MIN || value == CELL_GCM_MAX;
+		};
+		if (!valid_equation(equation & 0xffff) || !valid_equation(equation >> 16))
 			return std::nullopt;
 		const blend_key blend{true, static_cast<rsx::blend_factor>(source & 0xffff), static_cast<rsx::blend_factor>(destination & 0xffff),
-			static_cast<rsx::blend_factor>(source >> 16), static_cast<rsx::blend_factor>(destination >> 16)};
+			static_cast<rsx::blend_factor>(source >> 16), static_cast<rsx::blend_factor>(destination >> 16),
+			equation & 0xffff, equation >> 16};
 		for (auto factor : {blend.src_rgb, blend.dst_rgb, blend.src_alpha, blend.dst_alpha})
 		{
 			using enum rsx::blend_factor;
-			if (factor != zero && factor != one && factor != src_alpha && factor != one_minus_src_alpha)
+			if (factor != zero && factor != one && factor != src_color && factor != one_minus_src_color &&
+				factor != dst_color && factor != one_minus_dst_color && factor != src_alpha && factor != one_minus_src_alpha &&
+				factor != dst_alpha && factor != one_minus_dst_alpha && factor != src_alpha_saturate)
 				return std::nullopt;
 		}
 		return blend;
@@ -105,8 +115,11 @@ namespace mtl::draw
 			tests.back = tests.front;
 			if (tests.two_sided && !decode_stencil(regs, true, tests.back)) return false;
 		}
-		else if (!tests.depth_test && key.depth != pixel_format::invalid)
-			return false;
+		else if (!tests.depth_test)
+			// Zeta bound but neither test enabled (common for 2D/UI/post passes):
+			// drop the depth attachment from the pipeline instead of skipping
+			// the whole draw and leaving only the black clear.
+			key.depth = pixel_format::invalid;
 
 		const auto blend = decode_blend(regs.blend_enabled_mask(), raw[NV4097_SET_BLEND_EQUATION],
 			raw[NV4097_SET_BLEND_FUNC_SFACTOR], raw[NV4097_SET_BLEND_FUNC_DFACTOR]);
@@ -118,7 +131,8 @@ namespace mtl::draw
 		if (regs.color_mask_g(0)) key.color_mask |= RSX_GCM_CLEAR_GREEN_BIT;
 		if (regs.color_mask_b(0)) key.color_mask |= RSX_GCM_CLEAR_BLUE_BIT;
 		if (regs.color_mask_a(0)) key.color_mask |= RSX_GCM_CLEAR_ALPHA_BIT;
-		return key.color_mask != 0;
+		// color_mask == 0 is a depth/stencil prepass; Metal write mask None handles it.
+		return true;
 	}
 
 	constexpr bool can_load(const pipeline_key& key, const surface_contents& color, const surface_contents* depth)
@@ -127,7 +141,7 @@ namespace mtl::draw
 		const u32 required = (tests.depth_test ? RSX_GCM_CLEAR_DEPTH_BIT : 0) | (tests.stencil_test ? RSX_GCM_CLEAR_STENCIL_BIT : 0);
 		return !((RSX_GCM_CLEAR_COLOR_RGB_MASK | key.color_mask) & ~color.defined) &&
 			(!tests.stencil_test || key.depth == pixel_format::depth32_stencil8) &&
-			(key.depth == pixel_format::invalid ? !required : required && depth && !(required & ~depth->defined));
+			(!required || (depth && !(required & ~depth->defined)));
 	}
 
 	constexpr void mark_written(const pipeline_key& key, surface_contents& color, surface_contents* depth)

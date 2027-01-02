@@ -380,6 +380,7 @@ namespace mtl
 	{
 		bool enabled = false;
 		rsx::blend_factor src_rgb{}, dst_rgb{}, src_alpha{}, dst_alpha{};
+		u32 rgb_equation = CELL_GCM_FUNC_ADD, alpha_equation = CELL_GCM_FUNC_ADD;
 
 		auto operator<=>(const blend_key&) const = default;
 	};

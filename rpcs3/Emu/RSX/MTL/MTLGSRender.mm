@@ -115,6 +115,7 @@ kernel void expand_samples(texture2d_ms<float, access::read> image [[texture(0)]
 		rsx::scissor_state region{};
 		MTLPrimitiveType primitive = MTLPrimitiveTypeTriangle;
 		u32 count = 0;
+		u32 color_required = 0, depth_required = 0;
 	};
 
 	id<MTLSamplerState> make_sampler(id<MTLDevice> device, mtl::texture::sampler_key key)
@@ -263,9 +264,28 @@ kernel void expand_samples(texture2d_ms<float, access::read> image [[texture(0)]
 		switch (factor)
 		{
 		case rsx::blend_factor::one: return MTLBlendFactorOne;
+		case rsx::blend_factor::src_color: return MTLBlendFactorSourceColor;
+		case rsx::blend_factor::one_minus_src_color: return MTLBlendFactorOneMinusSourceColor;
+		case rsx::blend_factor::dst_color: return MTLBlendFactorDestinationColor;
+		case rsx::blend_factor::one_minus_dst_color: return MTLBlendFactorOneMinusDestinationColor;
 		case rsx::blend_factor::src_alpha: return MTLBlendFactorSourceAlpha;
 		case rsx::blend_factor::one_minus_src_alpha: return MTLBlendFactorOneMinusSourceAlpha;
+		case rsx::blend_factor::dst_alpha: return MTLBlendFactorDestinationAlpha;
+		case rsx::blend_factor::one_minus_dst_alpha: return MTLBlendFactorOneMinusDestinationAlpha;
+		case rsx::blend_factor::src_alpha_saturate: return MTLBlendFactorSourceAlphaSaturated;
 		default: return MTLBlendFactorZero;
+		}
+	}
+
+	MTLBlendOperation metal_blend_operation(u32 equation)
+	{
+		switch (equation)
+		{
+		case CELL_GCM_FUNC_SUBTRACT: return MTLBlendOperationSubtract;
+		case CELL_GCM_FUNC_REVERSE_SUBTRACT: return MTLBlendOperationReverseSubtract;
+		case CELL_GCM_MIN: return MTLBlendOperationMin;
+		case CELL_GCM_MAX: return MTLBlendOperationMax;
+		default: return MTLBlendOperationAdd;
 		}
 	}
 
@@ -306,6 +326,8 @@ kernel void expand_samples(texture2d_ms<float, access::read> image [[texture(0)]
 			color.destinationRGBBlendFactor = metal_factor(key.blend.dst_rgb);
 			color.sourceAlphaBlendFactor = metal_factor(key.blend.src_alpha);
 			color.destinationAlphaBlendFactor = metal_factor(key.blend.dst_alpha);
+			color.rgbBlendOperation = metal_blend_operation(key.blend.rgb_equation);
+			color.alphaBlendOperation = metal_blend_operation(key.blend.alpha_equation);
 		}
 		descriptor.depthAttachmentPixelFormat = metal_format(key.depth);
 		if (key.depth == mtl::pixel_format::depth32_stencil8)
@@ -428,7 +450,7 @@ kernel void expand_samples(texture2d_ms<float, access::read> image [[texture(0)]
 			MTLTextureDescriptor* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
 				width:width height:height mipmapped:NO];
 			descriptor.storageMode = MTLStorageModeShared;
-			descriptor.usage = MTLTextureUsageShaderWrite;
+			descriptor.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
 			id<MTLBuffer> buffer = [device newBufferWithLength:pitch * height options:MTLResourceStorageModeShared];
 			texture = [buffer newTextureWithDescriptor:descriptor offset:0 bytesPerRow:pitch];
 			return texture != nil;
@@ -459,16 +481,20 @@ struct MTLGSRender::metal_state
 	u32 capacity = 0;
 	std::chrono::steady_clock::time_point next_warning{};
 	std::chrono::steady_clock::time_point next_surface_warning{};
-	std::chrono::steady_clock::time_point next_draw_warning{};
+	std::map<std::string, std::chrono::steady_clock::time_point> next_draw_warnings;
 	std::string last_present_log;
 
 	bool skip_draw(const char* reason)
 	{
+		// Throttle per reason: one global timer hid every distinct cause
+		// behind whichever skip happened to log first.
 		const auto now = std::chrono::steady_clock::now();
-		if (now >= next_draw_warning)
+		auto& next = next_draw_warnings[reason ? reason : ""];
+		if (now >= next)
 		{
 			rsx_log.warning("Metal: skipping guest draw: %s", reason);
-			next_draw_warning = now + std::chrono::seconds(5);
+			next = now + std::chrono::seconds(5);
+			if (next_draw_warnings.size() > 64) next_draw_warnings.clear();
 		}
 		return false;
 	}
@@ -605,28 +631,50 @@ struct MTLGSRender::metal_state
 
 	// Games often draw into a surface they never cleared through RSX (blit-filled
 	// or reused display buffer). Surfaces were only created by clear(), so every
-	// such draw was skipped and the frame stayed black. Create and clear-init the
-	// attachment instead; guest contents are not preserved, matching a clear.
-	render_target* ensure_attachment(const rsx::context& ctx, const mtl::surface_key& key)
+	// such draw was skipped and the frame stayed black. Initialize only the
+	// aspects the draw actually needs, at submission time (end_draw), so a
+	// speculative prepare that later skips leaves no black authoritative
+	// surface behind. Color contents are uploaded from guest memory (preserving
+	// blit-filled backgrounds) and snapshotted as the writeback baseline.
+	render_target* ensure_attachment(const rsx::context& ctx, const mtl::surface_key& key, u32 required)
 	{
-		if (!key.address)
+		if (!key.address || !required)
 			return nullptr;
+		const bool is_color = key.color != rsx::surface_color_format{};
 		auto* target = surfaces.find(key);
-		if (target && target->contents.defined)
+		if (target && !(required & ~target->contents.defined))
 			return target;
 		if (!target)
 		{
 			id<MTLTexture> texture = make_target(device, key.format(), key.width, key.height, key.samples());
 			if (!texture)
 				return nullptr;
-			const usz bytes = std::max<usz>(texture.allocatedSize, key.texture_bytes());
-			target = surfaces.insert(key, render_target{texture}, bytes);
+			render_target fresh{texture};
+			usz bytes = std::max<usz>(texture.allocatedSize, key.texture_bytes());
+			if (is_color && mtl::transfer::color_surface(key.expanded(), mtl::scanout::max_local_bytes))
+			{
+				fresh.original.reset(new (std::nothrow) u8[key.texture_bytes()]);
+				if (fresh.original) bytes += key.texture_bytes();
+			}
+			target = surfaces.insert(key, std::move(fresh), bytes);
 			if (!target)
 				return nullptr;
 		}
-		mtl::color_tag tag{};
-		if (key.color != rsx::surface_color_format{})
+		const u32 missing = required & ~target->contents.defined;
+		if (!missing)
+			return target;
+
+		if (is_color)
 		{
+			// Alpha-only gap on an otherwise defined surface: declare it
+			// opaque instead of clear-wiping the defined RGB.
+			if (missing == RSX_GCM_CLEAR_ALPHA_BIT && (target->contents.defined & RSX_GCM_CLEAR_COLOR_RGB_MASK) == RSX_GCM_CLEAR_COLOR_RGB_MASK)
+			{
+				target->contents.defined |= RSX_GCM_CLEAR_ALPHA_BIT;
+				target->contents.uniform |= RSX_GCM_CLEAR_ALPHA_BIT;
+				target->contents.rgba[3] = 255;
+				return target;
+			}
 			std::optional<mtl::color_tag> sample;
 			if (!access_guest(ctx, key, [&]
 			{
@@ -634,32 +682,95 @@ struct MTLGSRender::metal_state
 				return sample.has_value();
 			}))
 				return nullptr;
-			tag = *sample;
+			// Baseline first: without it writeback/blit/CPU-read all break,
+			// and a main-memory surface must not be ensured at all.
+			if (!target->original && mtl::transfer::color_surface(key.expanded(), mtl::scanout::max_local_bytes))
+				target->original.reset(new (std::nothrow) u8[key.texture_bytes()]);
+			if (target->original)
+				target->original_valid = access_guest(ctx, key, [&]
+				{
+					return mtl::transfer::copy_rows(key.expanded(), {target->original.get(), key.texture_bytes()}, read_row);
+				});
+			if (key.io != mtl::memory::local && !target->original_valid)
+			{
+				surfaces.invalidate(key.address, key.end());
+				return nullptr;
+			}
+			bool uploaded = false;
+			if (target->original_valid && key.samples() == 1)
+			{
+				const u32 pitch = mtl::transfer::staging_pitch(key);
+				id<MTLBuffer> staging = [device newBufferWithLength:u64{pitch} * key.height options:MTLResourceStorageModeShared];
+				if (staging.contents)
+				{
+					auto* out = static_cast<u8*>(staging.contents);
+					for (u32 row = 0; row < key.height; ++row)
+					{
+						const u8* in = target->original.get() + usz{row} * key.width * 4;
+						u8* dst = out + usz{row} * pitch;
+						for (u32 column = 0; column < key.width; ++column, in += 4, dst += 4)
+						{
+							dst[0] = in[3]; dst[1] = in[2]; dst[2] = in[1]; dst[3] = in[0];
+						}
+					}
+					id<MTLCommandBuffer> commands = [queue commandBuffer];
+					id<MTLBlitCommandEncoder> blit = commands ? [commands blitCommandEncoder] : nil;
+					if (blit)
+					{
+						[blit copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:pitch sourceBytesPerImage:0
+							sourceSize:MTLSizeMake(key.width, key.height, 1) toTexture:target->texture
+							destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+						[blit endEncoding];
+						[commands commit];
+						uploaded = true;
+					}
+				}
+			}
+			if (!uploaded)
+			{
+				MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+				if (!pass)
+					return nullptr;
+				MTLRenderPassColorAttachmentDescriptor* color = pass.colorAttachments[0];
+				color.texture = target->texture;
+				color.loadAction = MTLLoadActionClear;
+				color.storeAction = MTLStoreActionStore;
+				color.clearColor = MTLClearColorMake(0, 0, 0, 1);
+				id<MTLCommandBuffer> commands = [queue commandBuffer];
+				id<MTLRenderCommandEncoder> encoder = commands ? [commands renderCommandEncoderWithDescriptor:pass] : nil;
+				if (!encoder)
+					return nullptr;
+				[encoder endEncoding];
+				[commands commit];
+				target->contents.uniform = RSX_GCM_CLEAR_COLOR_RGBA_MASK;
+				target->contents.rgba = {0, 0, 0, 255};
+			}
+			else
+			{
+				target->contents.uniform &= ~RSX_GCM_CLEAR_COLOR_RGBA_MASK;
+			}
+			target->contents.defined |= RSX_GCM_CLEAR_COLOR_RGBA_MASK;
+			target->tag = *sample;
+			rsx_log.notice("Metal: initialized uncleared color attachment 0x%x (%s)", key.address, uploaded ? "guest upload" : "clear");
+			return target;
 		}
+
+		// Depth/stencil: clear only the missing aspect, load the defined one.
 		MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
 		if (!pass)
 			return nullptr;
-		if (key.color != rsx::surface_color_format{})
+		pass.depthAttachment.texture = target->texture;
+		pass.depthAttachment.loadAction = (missing & RSX_GCM_CLEAR_DEPTH_BIT) ? MTLLoadActionClear
+			: (target->contents.defined & RSX_GCM_CLEAR_DEPTH_BIT) ? MTLLoadActionLoad : MTLLoadActionDontCare;
+		pass.depthAttachment.storeAction = MTLStoreActionStore;
+		pass.depthAttachment.clearDepth = 1.0;
+		if (target->texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8)
 		{
-			MTLRenderPassColorAttachmentDescriptor* color = pass.colorAttachments[0];
-			color.texture = target->texture;
-			color.loadAction = MTLLoadActionClear;
-			color.storeAction = MTLStoreActionStore;
-			color.clearColor = MTLClearColorMake(0, 0, 0, 1);
-		}
-		else
-		{
-			pass.depthAttachment.texture = target->texture;
-			pass.depthAttachment.loadAction = MTLLoadActionClear;
-			pass.depthAttachment.storeAction = MTLStoreActionStore;
-			pass.depthAttachment.clearDepth = 1.0;
-			if (target->texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8)
-			{
-				pass.stencilAttachment.texture = target->texture;
-				pass.stencilAttachment.loadAction = MTLLoadActionClear;
-				pass.stencilAttachment.storeAction = MTLStoreActionStore;
-				pass.stencilAttachment.clearStencil = 0;
-			}
+			pass.stencilAttachment.texture = target->texture;
+			pass.stencilAttachment.loadAction = (missing & RSX_GCM_CLEAR_STENCIL_BIT) ? MTLLoadActionClear
+				: (target->contents.defined & RSX_GCM_CLEAR_STENCIL_BIT) ? MTLLoadActionLoad : MTLLoadActionDontCare;
+			pass.stencilAttachment.storeAction = MTLStoreActionStore;
+			pass.stencilAttachment.clearStencil = 0;
 		}
 		id<MTLCommandBuffer> commands = [queue commandBuffer];
 		id<MTLRenderCommandEncoder> encoder = commands ? [commands renderCommandEncoderWithDescriptor:pass] : nil;
@@ -667,13 +778,19 @@ struct MTLGSRender::metal_state
 			return nullptr;
 		[encoder endEncoding];
 		[commands commit];
-		target->contents = {};
-		target->contents.defined = RSX_GCM_CLEAR_COLOR_RGBA_MASK | RSX_GCM_CLEAR_DEPTH_STENCIL_MASK;
-		target->contents.uniform = target->contents.defined;
-		target->contents.rgba = {0, 0, 0, 255};
-		target->contents.depth = 1.f;
-		target->tag = tag;
-		rsx_log.notice("Metal: clear-initialized uncleared attachment 0x%x", key.address);
+		if (missing & RSX_GCM_CLEAR_DEPTH_BIT)
+		{
+			target->contents.defined |= RSX_GCM_CLEAR_DEPTH_BIT;
+			target->contents.uniform |= RSX_GCM_CLEAR_DEPTH_BIT;
+			target->contents.depth = 1.f;
+		}
+		if ((missing & RSX_GCM_CLEAR_STENCIL_BIT) && target->texture.pixelFormat == MTLPixelFormatDepth32Float_Stencil8)
+		{
+			target->contents.defined |= RSX_GCM_CLEAR_STENCIL_BIT;
+			target->contents.uniform |= RSX_GCM_CLEAR_STENCIL_BIT;
+			target->contents.stencil = 0;
+		}
+		rsx_log.notice("Metal: initialized uncleared depth attachment 0x%x", key.address);
 		return target;
 	}
 
@@ -694,8 +811,13 @@ struct MTLGSRender::metal_state
 			return skip_draw("unsupported primitive, range or restart barrier");
 
 		const auto& layout = ctx.fb.layout;
-		if (ctx.fb.current_context != rsx::context_draw || layout.target == rsx::surface_target::none || !bound[0].address ||
-			bound != mtl::draw::framebuffer_keys(layout, regs) || !mapped(ctx, bound[0]) || (ctx.graphics_state & (rsx::rtt_config_dirty | rsx::scissor_config_state_dirty)) ||
+		if (layout.target != rsx::surface_target::surface_a)
+			return skip_draw("MRT or surface-B-only target not supported");
+		const auto keys = mtl::draw::framebuffer_keys(layout, regs);
+		// Validate only the attachments actually used (color A + zeta); an
+		// unsupported B/C/D entry must not poison an otherwise valid draw.
+		if (ctx.fb.current_context != rsx::context_draw || !bound[0].address ||
+			bound[0] != keys[0] || bound.back() != keys.back() || !mapped(ctx, bound[0]) || (ctx.graphics_state & (rsx::rtt_config_dirty | rsx::scissor_config_state_dirty)) ||
 			regs.surface_clip_width() != layout.width || regs.surface_clip_height() != layout.height || regs.surface_clip_origin_x() || regs.surface_clip_origin_y() ||
 			regs.window_offset_x() || regs.window_offset_y() || regs.window_clip_type() ||
 			regs.window_clip_horizontal() < layout.width || regs.window_clip_vertical() < layout.height)
@@ -708,10 +830,14 @@ struct MTLGSRender::metal_state
 		if (!targets || !mtl::draw::configure_state(regs, *targets, g_cfg.video.shader_precision != gpu_preset_level::low))
 			return skip_draw("unsupported raster, depth/stencil, alpha or blend state");
 		draw.key = *targets;
-		auto* color = ensure_attachment(ctx, bound[0]);
-		auto* depth = bound.back().address ? ensure_attachment(ctx, bound.back()) : nullptr;
-		if (!color || !mtl::draw::can_load(draw.key, color->contents, depth ? &depth->contents : nullptr))
-			return skip_draw("attachments need a matching clear first");
+		// Do not initialize attachments here: prepare is speculative and a
+		// later skip must not leave a black surface claiming authority over
+		// guest contents. Record what end_draw must ensure at submission.
+		const auto& tests = draw.key.depth_stencil;
+		draw.color_required = RSX_GCM_CLEAR_COLOR_RGB_MASK | draw.key.color_mask;
+		draw.depth_required = (tests.depth_test ? RSX_GCM_CLEAR_DEPTH_BIT : 0) | (tests.stencil_test ? RSX_GCM_CLEAR_STENCIL_BIT : 0);
+		if (draw.depth_required && !bound.back().address)
+			return skip_draw("depth/stencil test without zeta surface");
 
 		const u32 start = regs.transform_program_start();
 		if (start >= regs.transform_program.size() / 4)
@@ -760,8 +886,8 @@ struct MTLGSRender::metal_state
 			}
 		}
 		const auto& vertex = functions.get({vp, std::span(regs.transform_program).subspan(start * 4)}, compile);
-		const auto& fragment = functions.get({fp, words}, compile);
 		if (!vertex.resource) return skip_draw(vertex.error.c_str());
+		const auto& fragment = functions.get({fp, words}, compile);
 		if (!fragment.resource) return skip_draw(fragment.error.c_str());
 		const u16 uploaded = upload_textures(ctx, draw, fragment.layout.texture_samplers);
 		if (!mtl::bind_shaders(draw.key, vertex, fragment, uploaded)) return skip_draw("missing texture, sampler, attribute or unmatched stage inputs");
@@ -771,13 +897,16 @@ struct MTLGSRender::metal_state
 		{
 			NSError* error = nil;
 			id<MTLRenderPipelineState> state = make_pipeline(device, draw.key, vertex.resource.function, fragment.resource.function, &error);
+			if (!state)
+				// Never negative-cache nil: retry next draw instead of
+				// skipping this pipeline key forever.
+				return skip_draw(error.localizedDescription.UTF8String ? error.localizedDescription.UTF8String : "render pipeline unavailable");
 			if (pipelines.size() >= 128) pipelines.erase(pipelines.begin());
 			pipeline = pipelines.emplace(draw.key, state).first;
-			if (!state && error.localizedDescription.UTF8String) return skip_draw(error.localizedDescription.UTF8String);
 		}
 		draw.pipeline = pipeline->second;
 		if (!draw.pipeline) return skip_draw("render pipeline unavailable");
-		if (depth)
+		if (draw.depth_required)
 		{
 			auto state = depth_states.find(draw.key.depth_stencil);
 			if (state == depth_states.end())
@@ -915,7 +1044,8 @@ struct MTLGSRender::metal_state
 				if (completed.status == MTLCommandBufferStatusError)
 				{
 					failed->store(true);
-					rsx_log.error("Metal: command buffer failed");
+					rsx_log.error("Metal: command buffer failed: %s",
+						completed.error.localizedDescription.UTF8String ? completed.error.localizedDescription.UTF8String : "unknown");
 				}
 				dispatch_semaphore_signal(ready);
 			}];
@@ -1089,9 +1219,32 @@ struct MTLGSRender::metal_state
 		if (!address)
 			return "unmapped local address";
 
-		if (auto* surface = surfaces.find_if([&](const auto& key) { return key.matches(address, image); }))
+		// Prefer an exact layout match, but fall back to any defined color
+		// surface at the display address and scale it: pitch/dimension
+		// mismatch alone must not drop to a never-written-back guest
+		// snapshot (black or stale frame).
+		mtl::surface_key matched{};
+		auto* surface = surfaces.find_if([&](const auto& key)
 		{
-			if (mtl::sample_color(address, image, read_pixel) != surface->tag)
+			if (key.matches(address, image)) { matched = key; return true; }
+			return false;
+		});
+		if (!surface)
+			surface = surfaces.find_if([&](const auto& key)
+			{
+				if (key.io == mtl::memory::local && key.address == address && key.color != rsx::surface_color_format{} &&
+					((key.format() == mtl::pixel_format::bgra8 && image.color == mtl::scanout::format::xrgb) ||
+					 (key.format() == mtl::pixel_format::rgba8 && image.color == mtl::scanout::format::xbgr)))
+				{
+					matched = key;
+					return true;
+				}
+				return false;
+			});
+		if (surface && (surface->contents.defined & RSX_GCM_CLEAR_COLOR_RGB_MASK) == RSX_GCM_CLEAR_COLOR_RGB_MASK)
+		{
+			const bool same_layout = matched.columns() == image.width && matched.rows() == image.height && matched.pitch == image.pitch;
+			if (same_layout && mtl::sample_color(address, image, read_pixel) != surface->tag)
 			{
 				surfaces.invalidate(address, u64{address} + image.bytes);
 			}
@@ -1099,7 +1252,8 @@ struct MTLGSRender::metal_state
 			{
 				id<MTLTexture> resolved = resolve_color(commands, surface->texture);
 				if (!resolved) return "could not resolve guest samples";
-				if (surface->contents.direct_blit(image, region.width(), region.height()))
+				if (surface->contents.direct_blit(image, region.width(), region.height()) &&
+					resolved.width >= region.width() && resolved.height >= region.height())
 				{
 					source = resolved;
 					return nullptr;
@@ -1117,6 +1271,13 @@ struct MTLGSRender::metal_state
 					return nullptr;
 				}
 				if (surface->texture.sampleCount > 1) return "could not convert resolved samples";
+				// No fit pipeline: direct blit crop beats a stale guest snapshot.
+				if (resolved.width >= region.width() && resolved.height >= region.height() &&
+					resolved.pixelFormat == MTLPixelFormatBGRA8Unorm)
+				{
+					source = resolved;
+					return nullptr;
+				}
 			}
 		}
 
@@ -1416,12 +1577,20 @@ bool MTLGSRender::end_draw()
 		m_metal->pending_draw.reset();
 		metal_state::submission work(*this);
 		const auto& bound = m_metal->bound;
-		auto* color = m_metal->surfaces.find(bound[0]);
-		auto* depth = draw.depth ? m_metal->surfaces.find(bound.back()) : nullptr;
-		if (!m_frame || !m_frame->shown() || !color || (draw.depth && !depth) ||
-			!mtl::draw::can_load(draw.key, color->contents, depth ? &depth->contents : nullptr) ||
-			!access_guest(*m_ctx, bound[0], [&] { return mtl::sample_color(bound[0].address, bound[0].expanded(), read_pixel) == color->tag; }))
+		if (!m_frame || !m_frame->shown() || !bound[0].address)
 			return m_metal->skip_draw("inactive frame or changed attachments");
+		// Guest contents changed behind our back (blit/CPU fill): drop the
+		// stale surface and re-initialize from guest instead of skipping
+		// every later draw on a tag mismatch.
+		if (auto* existing = m_metal->surfaces.find(bound[0]);
+			existing && (existing->contents.defined & RSX_GCM_CLEAR_COLOR_RGB_MASK) &&
+			!access_guest(*m_ctx, bound[0], [&] { return mtl::sample_color(bound[0].address, bound[0].expanded(), read_pixel) == existing->tag; }))
+			m_metal->surfaces.invalidate(bound[0].address, bound[0].end());
+		auto* color = m_metal->ensure_attachment(*m_ctx, bound[0], draw.color_required);
+		auto* depth = draw.depth_required ? m_metal->ensure_attachment(*m_ctx, bound.back(), draw.depth_required) : nullptr;
+		if (!color || (draw.depth_required && !depth) ||
+			!mtl::draw::can_load(draw.key, color->contents, depth ? &depth->contents : nullptr))
+			return m_metal->skip_draw("attachments could not be initialized");
 		for (const auto& unit : draw.units)
 		{
 			if (!unit.texture) continue;

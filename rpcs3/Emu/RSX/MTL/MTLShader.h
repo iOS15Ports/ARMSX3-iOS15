@@ -5,6 +5,7 @@
 #include <array>
 #include <compare>
 #include <list>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -120,6 +121,13 @@ namespace mtl::shader
 					result.error = "missing Metal function";
 			}
 
+			// Never negative-cache a failed compile: a transient failure would
+			// otherwise skip every later draw with this program forever.
+			if (!resource)
+			{
+				m_failed.emplace(entry{std::move(key), std::move(result.layout), std::move(resource), std::move(result.error), ++m_last_id});
+				return *m_failed;
+			}
 			if (m_entries.size() == limit)
 				m_entries.pop_back();
 			return m_entries.emplace_front(entry{std::move(key), std::move(result.layout), std::move(resource), std::move(result.error), ++m_last_id});
@@ -127,6 +135,7 @@ namespace mtl::shader
 
 	private:
 		std::list<entry> m_entries;
+		std::optional<entry> m_failed;
 		u64 m_last_id = 0;
 	};
 }
